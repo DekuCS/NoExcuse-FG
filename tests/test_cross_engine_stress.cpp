@@ -156,7 +156,10 @@ struct GpuEnv {
         if (const char* ey = getenv("MFG_TEST_Y")) { char* end = nullptr; long v = strtol(ey, &end, 10); if (end && end != ey) wy = (int)v; }
         hwnd = CreateWindowExA(0, "MfgStressWnd", "MFG Stress", WS_OVERLAPPEDWINDOW,
                                wx, wy, std::min(w, 1280), std::min(h, 720), nullptr, nullptr, wc.hInstance, nullptr);
-        SetWindowPos(hwnd, HWND_BOTTOM, wx, wy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (getenv("MFG_TEST_BOTTOM") && atoi(getenv("MFG_TEST_BOTTOM")) != 0)
+            SetWindowPos(hwnd, HWND_BOTTOM, wx, wy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        else
+            ShowWindow(hwnd, SW_SHOWNA);
 
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) return false;
         for (UINT i = 0; fac->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; i++) {
