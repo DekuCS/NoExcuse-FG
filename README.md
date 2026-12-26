@@ -24,6 +24,9 @@
 > [!CAUTION]
 > **Single-Player Games Only:** Do **not** use NoExcuse in online or multiplayer games with Anti-Cheat (EAC, BattlEye, Ricochet, Vanguard, VAC, etc.), as DLL proxies and runtime hooks can trigger an account ban.
 
+> [!NOTE]
+> **Future Official AMD MFG (`v2.0` Roadmap):** Once AMD releases an active native Multi-Frame Generation (MFG) backend for RX 9000 (RDNA 4), NoExcuse-FG plans to evaluate and port it to **RDNA 3 / 3.5 (RX 7000)** and **RDNA 2 (RX 6000)** via our existing local shader pipeline — while keeping **Fractional Adaptive FG**, **QueueCut**, **FSR 3.1 auto-upgrade**, and **HUD-FIX** on top.
+
 ---
 
 ## Live In-Game Preview
