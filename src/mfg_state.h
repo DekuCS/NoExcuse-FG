@@ -4,6 +4,7 @@
 // Part of NoExcuse-FG (included inside namespace mfg by src/mfg_swapchain.h).
 
 static constexpr uint64_t DESC_SC_WRAP_DX12        = 0x00030001ULL;
+static constexpr uint64_t DESC_SC_REGISTER_UI_DX12 = 0x00030002ULL;
 static constexpr uint64_t DESC_SC_NEW_DX12         = 0x00030005ULL;
 static constexpr uint64_t DESC_SC_FOR_HWND_DX12    = 0x00030006ULL;
 static constexpr uint64_t DESC_SC_NEW_CREATED_DX12 = 0x0003000AULL;
@@ -553,6 +554,8 @@ struct EngineState {
     std::atomic<uint64_t> totalMfgBursts{0};
     std::atomic<int> diagPresentLogsLeft{0};
     std::atomic<bool> hasPresentCb{false};
+    std::atomic<bool> hasUiResource{false};
+    std::atomic<uint32_t> uiResourceFlags{0};
     int64_t lastRealPresentQpc = 0;
 
     // Overlay renderer & comprehensive DX12 telemetry/benchmark engine
@@ -722,7 +725,7 @@ struct EngineState {
     std::atomic<uint64_t> lastFgConfigureTick{0};
 
     // Automatic broken/black HUDLess watchdog with hysteresis & exact-zero dark-scene protection
-    // hudlessGuardStatus: 0=OFF, 1=OK (verified non-black), 2=FALLBACK (switched to presentColor), 3=CHECK, 4=FIX (presentCb HUD-Fix)
+    // hudlessGuardStatus: 0=OFF, 1=OK (verified non-black), 2=FALLBACK (switched to presentColor), 3=CHECK, 4=FIX (presentCb/UiResource HUD-Fix)
     std::atomic<bool>    hudlessCurrentlyAttached{false};
     std::atomic<bool>    rawHudlessAttached{false};
     std::atomic<bool>    autoDisableHudless{false};
@@ -855,4 +858,17 @@ struct EngineState {
 };
 
 static EngineState g_mfg;
+
+static inline bool hasPostHudComposite() {
+    return g_mfg.hasPresentCb.load(std::memory_order_acquire) ||
+           g_mfg.hasUiResource.load(std::memory_order_acquire) ||
+           g_mfg.larpPostHudActive;
+}
+
+static inline const char* postHudCompositeSource() {
+    if (g_mfg.hasPresentCb.load(std::memory_order_acquire))  return "PresentCb";
+    if (g_mfg.hasUiResource.load(std::memory_order_acquire)) return "UiResource";
+    if (g_mfg.larpPostHudActive)                             return "Larp";
+    return "None";
+}
 

@@ -49,8 +49,9 @@ static const char kHudFixHlsl[] =
     "      float trust = 1.0f - smoothstep(0.0035f, 0.020f, res);\n"
     "      oneMinusA = k * trust;\n"
     "    } else if (dC < 0.18f) {\n"
-    "      float3 ratio = saturate((hC + 0.02f) / (rC + 0.02f));\n"
-    "      float3 invR  = saturate((1.02f - hC) / (1.02f - rC));\n"
+    "      float3 ratio = saturate((hC + 0.02f) / max(rC + 0.02f, 1e-4f));\n"
+    "      float3 invR  = (max(max(hC.r, hC.g), hC.b) <= 1.0f && max(max(rC.r, rC.g), rC.b) <= 1.0f)\n"
+    "                   ? saturate((1.02f - hC) / max(1.02f - rC, 1e-4f)) : float3(0.0f, 0.0f, 0.0f);\n"
     "      float kEst = (hC.r <= rC.r && hC.g <= rC.g && hC.b <= rC.b)\n"
     "                 ? min(ratio.r, min(ratio.g, ratio.b))\n"
     "                 : ((hC.r >= rC.r && hC.g >= rC.g && hC.b >= rC.b)\n"
@@ -65,11 +66,11 @@ static const char kHudFixHlsl[] =
     "      if (Cnt > 3u) Dst3[id.xy] = c;\n"
     "      if (Cnt > 4u) Dst4[id.xy] = c;\n"
     "    } else {\n"
-    "      Dst0[id.xy] = float4(saturate(hC + oneMinusA * (Dst0[id.xy].rgb - rC)), 1.0f);\n"
-    "      if (Cnt > 1u) Dst1[id.xy] = float4(saturate(hC + oneMinusA * (Dst1[id.xy].rgb - rC)), 1.0f);\n"
-    "      if (Cnt > 2u) Dst2[id.xy] = float4(saturate(hC + oneMinusA * (Dst2[id.xy].rgb - rC)), 1.0f);\n"
-    "      if (Cnt > 3u) Dst3[id.xy] = float4(saturate(hC + oneMinusA * (Dst3[id.xy].rgb - rC)), 1.0f);\n"
-    "      if (Cnt > 4u) Dst4[id.xy] = float4(saturate(hC + oneMinusA * (Dst4[id.xy].rgb - rC)), 1.0f);\n"
+    "      Dst0[id.xy] = float4(max(hC + oneMinusA * (Dst0[id.xy].rgb - rC), 0.0f), 1.0f);\n"
+    "      if (Cnt > 1u) Dst1[id.xy] = float4(max(hC + oneMinusA * (Dst1[id.xy].rgb - rC), 0.0f), 1.0f);\n"
+    "      if (Cnt > 2u) Dst2[id.xy] = float4(max(hC + oneMinusA * (Dst2[id.xy].rgb - rC), 0.0f), 1.0f);\n"
+    "      if (Cnt > 3u) Dst3[id.xy] = float4(max(hC + oneMinusA * (Dst3[id.xy].rgb - rC), 0.0f), 1.0f);\n"
+    "      if (Cnt > 4u) Dst4[id.xy] = float4(max(hC + oneMinusA * (Dst4[id.xy].rgb - rC), 0.0f), 1.0f);\n"
     "    }\n"
     "  }\n"
     "}\n";
@@ -192,7 +193,7 @@ static bool ensureHudRawTextures(ID3D12Device* dev) {
 
 static bool hudFixWanted() {
     return g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && g_mfg.extraUavCapable &&
-           (g_mfg.hasPresentCb.load(std::memory_order_acquire) || g_mfg.larpPostHudActive);
+           hasPostHudComposite();
 }
 
 static bool submitHudFix(
@@ -329,8 +330,8 @@ static bool submitHudFix(
 
     if (!g_mfg.hudFixLogged && g_mfg.log) {
         g_mfg.hudFixLogged = true;
-        g_mfg.log("[RDNA-MLFG] HUD-FIX: ACTIVE (1-dispatch G0 UI -> %d extra frame(s), %ux%u fmt=%d thr=%.4f%s)\n",
-            cnt, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt, thr, extCl ? ", AsyncCompute" : "");
+        g_mfg.log("[RDNA-MLFG] HUD-FIX: ACTIVE (1-dispatch G0 UI -> %d extra frame(s), %ux%u fmt=%d thr=%.4f src=%s%s)\n",
+            cnt, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt, thr, postHudCompositeSource(), extCl ? ", AsyncCompute" : "");
     }
     return true;
 }

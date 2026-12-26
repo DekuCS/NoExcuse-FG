@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.0";
+static constexpr const char* kProductVersion = "1.7.1-preview.1";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -672,7 +672,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.0 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.7.1-preview.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2005,8 +2005,34 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
     if (!g_isFsr402Core) return g_origConfigure(context, desc);
     const int forceSync = g_cfgForceSync ? 1 : 0;
     const ffxApiHeader* fgCfgNode = nullptr;
+    const ffxApiHeader* uiRegNode = nullptr;
     for (const ffxApiHeader* c = desc; c; c = c->pNext) {
-        if (c->type == 0x00020002ULL) { fgCfgNode = c; break; }
+        if (!fgCfgNode && c->type == 0x00020002ULL) fgCfgNode = c;
+        if (!uiRegNode && c->type == 0x00030002ULL) uiRegNode = c;
+    }
+    if (uiRegNode) {
+        // ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceDX12 (0x00030002):
+        //   +0x00 header (16B), +0x10 FfxApiResource uiResource (48B; resource ptr at +0x10), +0x40 uint32_t flags
+        const uint8_t* raw = (const uint8_t*)uiRegNode;
+        void* uiRes = *(void* const*)(raw + 16);
+        uint32_t uiFlags = *(const uint32_t*)(raw + 64);
+        const bool uiOn = (uiRes != nullptr);
+        mfg::onConfigureUiResource(uiOn, uiFlags);
+        static std::atomic<int> sLastUiState{-1};
+        static std::atomic<uint32_t> sLastUiFlags{0xFFFFFFFFu};
+        const int curUiState = uiOn ? 1 : 0;
+        const int prevUiState = sLastUiState.exchange(curUiState, std::memory_order_relaxed);
+        const uint32_t prevUiFlags = sLastUiFlags.exchange(uiFlags, std::memory_order_relaxed);
+        if (prevUiState != curUiState || (uiOn && prevUiFlags != uiFlags)) {
+            if (uiOn) {
+                const uint32_t* ffx = (const uint32_t*)(raw + 24);
+                logMsg("[RDNA-MLFG] ffxConfigure RegisterUiResource: res=%p ffxFmt=%u dim=%ux%u state=0x%X flags=0x%X (premul=%d dblBuf=%d)\n",
+                    uiRes, ffx[1], ffx[2], ffx[3], ffx[8], uiFlags,
+                    (uiFlags & 1u) ? 1 : 0, (uiFlags & 2u) ? 1 : 0);
+            } else {
+                logMsg("[RDNA-MLFG] ffxConfigure RegisterUiResource: res=0000000000000000 (unregistered)\n");
+            }
+        }
     }
     if (fgCfgNode) {
         const uint8_t* raw = (const uint8_t*)fgCfgNode;
@@ -2042,13 +2068,17 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
         mfg::onTeleFgConfigure(effAsync, hudRes != nullptr && !modHudless, hudRes != nullptr);
         int cIdx = g_cfgLogCount.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> sLastHudState{-1};
+        static std::atomic<int> sLastEnCbState{-1};
         const int curHudState = (fgEn && hudRes != nullptr) ? 1 : 0;
         const int prevHudState = sLastHudState.exchange(curHudState, std::memory_order_relaxed);
         const bool hudTransitioned = (prevHudState != -1 && prevHudState != curHudState);
-        if (cIdx < 8 || hudTransitioned) {
+        const int curEnCbState = (fgEn ? 1 : 0) | ((pCb != nullptr) ? 2 : 0);
+        const int prevEnCbState = sLastEnCbState.exchange(curEnCbState, std::memory_order_relaxed);
+        const bool enCbTransitioned = (prevEnCbState != -1 && prevEnCbState != curEnCbState);
+        if (cIdx < 8 || hudTransitioned || enCbTransitioned) {
             logMsg("[RDNA-MLFG] ffxConfigure FG: enabled=%d allowAsync=%d%s flags=0x%X sc=%p presentCb=%p hudless=%p onlyGen=%d forceSync=%d disableHudless=%d%s\n",
                 fgEn ? 1 : 0, effAsync ? 1 : 0, modAsyncOn ? "(auto)" : "", origFlags, scPtr, pCb, hudRes, onlyGen ? 1 : 0, forceSync, modHudless ? 1 : 0,
-                hudTransitioned ? " [HUDLESS-CHANGE]" : "");
+                hudTransitioned ? " [HUDLESS-CHANGE]" : (enCbTransitioned ? " [STATE-CHANGE]" : ""));
             if ((cIdx == 0 || hudTransitioned) && fgEn && hudRes) {
                 auto* hr = (ID3D12Resource*)hudRes;
                 D3D12_RESOURCE_DESC rd = hr->GetDesc();
@@ -2088,7 +2118,7 @@ ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxApiHeader* desc) {
                 return g_origConfigure(context, (const ffxApiHeader*)cfgCopy);
             }
         }
-    } else if (g_cfgLogCount.fetch_add(1, std::memory_order_relaxed) < 8) {
+    } else if (!uiRegNode && g_cfgLogCount.fetch_add(1, std::memory_order_relaxed) < 8) {
         logDescChain("ffxConfigure", desc);
     }
     std::lock_guard<std::mutex> cfgLk(g_origConfigureMtx);
