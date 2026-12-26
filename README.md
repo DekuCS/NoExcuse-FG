@@ -8,6 +8,7 @@
 [![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
 [![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
 > [!IMPORTANT]
