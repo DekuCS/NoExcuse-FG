@@ -357,7 +357,7 @@ static void onTeleFgConfigure(bool asyncW, bool hudless, bool rawHudless = false
     int st = 0;
     if (g_mfg.autoDisableHudless.load(std::memory_order_acquire) && !hudless) st = 2; // FALLBACK
     else if (hudless) st = g_mfg.hudlessGuardChecked ? 1 : 3;             // OK or CHECK
-    else if (g_mfg.hasPresentCb.load(std::memory_order_relaxed) && g_mfg.hudFixEnabled) st = 4; // HUD-FIX
+    else if (hasPostHudComposite() && g_mfg.hudFixEnabled) st = 4; // HUD-FIX
     g_mfg.hudlessGuardStatus.store(st, std::memory_order_release);
     if (g_mfg.fgConfiguredEnabled.load(std::memory_order_relaxed) || hudless) {
         g_mfg.tele.onFgConfigure(asyncW, hudless);
@@ -397,6 +397,18 @@ static void maybeTickHudlessSelfHeal(bool isResetFrame = false) {
 }
 static void onTelePrepDispatch(uint32_t rW, uint32_t rH, float fovRad) { g_mfg.tele.onPrepDispatch(rW, rH, fovRad); }
 static void flushSessionBenchmark(const char* reason) { g_mfg.tele.flushSessionReport(reason); }
+
+static void onConfigureUiResource(bool attached, uint32_t flags) {
+    g_mfg.hasUiResource.store(attached, std::memory_order_release);
+    g_mfg.uiResourceFlags.store(attached ? flags : 0u, std::memory_order_release);
+    if (attached && g_mfg.hudFixEnabled && !g_mfg.hudFixFailed &&
+        !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire)) {
+        g_mfg.hudlessGuardStatus.store(4, std::memory_order_release); // HUD-FIX active
+    } else if (!attached && !hasPostHudComposite() &&
+               g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed) == 4) {
+        g_mfg.hudlessGuardStatus.store(0, std::memory_order_release); // OFF
+    }
+}
 
 static void onConfigureFg(bool enabled, bool hasPresentCb) {
     bool prev = g_mfg.fgConfiguredEnabled.exchange(enabled, std::memory_order_acq_rel);
@@ -1305,6 +1317,8 @@ static void releaseAllPresentObjects() {
     if (g_mfg.hudHeap)    { g_mfg.hudHeap->Release();    g_mfg.hudHeap = nullptr; }
     g_mfg.hudDev = nullptr;
     g_mfg.hudDescLayers = 0;
+    g_mfg.hasUiResource.store(false, std::memory_order_release);
+    g_mfg.uiResourceFlags.store(0u, std::memory_order_release);
     for (int i = 0; i < CMD_RING_SLOTS; i++) {
         if (g_mfg.cmdList[i])  { g_mfg.cmdList[i]->Release();  g_mfg.cmdList[i] = nullptr; }
         if (g_mfg.cmdAlloc[i]) { g_mfg.cmdAlloc[i]->Release(); g_mfg.cmdAlloc[i] = nullptr; }

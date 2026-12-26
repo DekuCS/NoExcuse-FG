@@ -192,7 +192,7 @@ static bool ensureHudRawTextures(ID3D12Device* dev) {
 
 static bool hudFixWanted() {
     return g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && g_mfg.extraUavCapable &&
-           (g_mfg.hasPresentCb.load(std::memory_order_acquire) || g_mfg.larpPostHudActive);
+           hasPostHudComposite();
 }
 
 static bool submitHudFix(
@@ -329,8 +329,8 @@ static bool submitHudFix(
 
     if (!g_mfg.hudFixLogged && g_mfg.log) {
         g_mfg.hudFixLogged = true;
-        g_mfg.log("[RDNA-MLFG] HUD-FIX: ACTIVE (1-dispatch G0 UI -> %d extra frame(s), %ux%u fmt=%d thr=%.4f%s)\n",
-            cnt, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt, thr, extCl ? ", AsyncCompute" : "");
+        g_mfg.log("[RDNA-MLFG] HUD-FIX: ACTIVE (1-dispatch G0 UI -> %d extra frame(s), %ux%u fmt=%d thr=%.4f src=%s%s)\n",
+            cnt, g_mfg.extraW, g_mfg.extraH, (int)g_mfg.extraFmt, thr, postHudCompositeSource(), extCl ? ", AsyncCompute" : "");
     }
     return true;
 }

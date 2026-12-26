@@ -88,6 +88,14 @@ struct FfxDispatchPrepV2 {
     FfxApiResource motionVectors;
     float cameraPosition[3], cameraUp[3], cameraRight[3], cameraForward[3];
 };
+struct FfxConfigureRegisterUiDX12 {
+    ffxConfigureDescHeader header;
+    FfxApiResource         uiResource;
+    uint32_t               flags;
+};
+static_assert(offsetof(FfxConfigureRegisterUiDX12, uiResource) == 16, "uiResource offset");
+static_assert(offsetof(FfxConfigureRegisterUiDX12, flags) == 64, "flags offset");
+
 struct FfxPresentCbParams {
     ffxDispatchDescHeader header;
     void* commandList;
@@ -5275,6 +5283,118 @@ static int case_deferred_inverted_phase_persistence_and_rollback() {
     return (!smOk || presentFailed || FAILED(devRem) || g_fgCbCount.load() < 55 || !adaptLive || adaptInv > 0 || adaptRb > 0) ? 43 : 0;
 }
 
+// CASE 46: Issue #12 (Space Marine 2) — SwapChain RegisterUiResourceDX12 (0x00030002) HUD-FIX Activation
+//   - Game passes HUDLessColor=NULL and presentCallback=NULL, and registers a separate UI surface via
+//     ffxConfigure(scCtx, 0x00030002) with USE_PREMUL_ALPHA | ENABLE_INTERNAL_UI_DOUBLE_BUFFERING.
+//   - Also sends 9 startup enabled=0 calls first (proving state-transition logging never goes silent).
+//   - Verifies clean=1, hudRawFused=1, HUD-FIX: ACTIVE (src=UiResource), clean unregister, and devRem=0.
+static int case_register_ui_resource_hudfix_4x_adapt() {
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=4\nFrameGenMultiplier=4\nAutoVrrCap=2\nHudFix=1\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    if (!setupBasicScAndFg(env, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, scCtx, ffxSC)) return 98;
+    ID3D12Resource* d     = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mv    = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* uiTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!d || !mv || !uiTex) return 97;
+
+    // Upload a bright opaque HUD bar onto uiTex (alpha=255 in top band, transparent elsewhere)
+    std::vector<uint8_t> uiPix((size_t)W * H * 4, 0);
+    for (uint32_t y = 20; y < 80; ++y) {
+        for (uint32_t x = 40; x < 360; ++x) {
+            size_t i = ((size_t)y * W + x) * 4;
+            uiPix[i + 0] = 240; uiPix[i + 1] = 220; uiPix[i + 2] = 60; uiPix[i + 3] = 255;
+        }
+    }
+    env.uploadRgba8(uiTex, W, H, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, uiPix);
+
+    // Reproduce 9 startup enabled=0 calls before gameplay begins
+    for (int i = 0; i < 9; ++i) {
+        FfxConfigureFG cfgOff = {};
+        cfgOff.header.type = 0x00020002ULL;
+        cfgOff.swapChain = ffxSC;
+        cfgOff.frameGenerationEnabled = false;
+        cfgOff.allowAsyncWorkloads = false;
+        cfgOff.generationRect = {0, 0, (int)W, (int)H};
+        g_api.config(&g_fgCtx, &cfgOff.header);
+    }
+
+    FfxApiResource uiRes = {};
+    uiRes.resource = uiTex;
+    uiRes.description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
+    uiRes.description.format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    uiRes.description.width = W;
+    uiRes.description.height = H;
+    uiRes.description.depth = 1;
+    uiRes.description.mipCount = 1;
+    uiRes.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+
+    std::vector<uint8_t> bb((size_t)W * H * 4);
+    bool presentFailed = false;
+    g_fgCbCount.store(0);
+    for (int f = 1; f <= 38; ++f) {
+        const uint8_t v = (uint8_t)(40 + ((f * 7) % 160));
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            bb[i * 4 + 0] = v;
+            bb[i * 4 + 1] = (uint8_t)(v / 2);
+            bb[i * 4 + 2] = (uint8_t)(220 - v);
+            bb[i * 4 + 3] = 255;
+        }
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) { env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, bb); curBB->Release(); }
+
+        FfxConfigureRegisterUiDX12 uiReg = {};
+        uiReg.header.type = 0x00030002ULL;
+        if (f <= 32) {
+            uiReg.uiResource = uiRes;
+            uiReg.flags = 3u; // USE_PREMUL_ALPHA | ENABLE_INTERNAL_UI_DOUBLE_BUFFERING
+        } else {
+            uiReg.uiResource = {};
+            uiReg.flags = 0u;
+        }
+        g_api.config(&scCtx, &uiReg.header);
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.presentCallback = nullptr; // Explicitly NULL: UI comes solely from RegisterUiResourceDX12!
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        dispatchPrep(env, (uint64_t)f, W, H, d, mv, W, H, f == 1);
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        Sleep(10);
+    }
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr);
+    ffxSC->Release();
+    g_api.destroy(&scCtx, nullptr);
+    uiTex->Release(); d->Release(); mv->Release();
+    env.cleanup();
+
+    std::string log = readLogFile();
+    const bool hasRegOn   = (log.find("ffxConfigure RegisterUiResource: res=") != std::string::npos) &&
+                            (log.find("flags=0x3 (premul=1 dblBuf=1)") != std::string::npos);
+    const bool hasRegOff  = (log.find("ffxConfigure RegisterUiResource: res=0000000000000000 (unregistered)") != std::string::npos);
+    const bool hasStateCh = (log.find("ffxConfigure FG: enabled=1") != std::string::npos) &&
+                            (log.find("[STATE-CHANGE]") != std::string::npos);
+    const bool hasClean   = (log.find("clean=1, hudRawFused=1") != std::string::npos);
+    const bool hasHudFix  = (log.find("HUD-FIX: ACTIVE") != std::string::npos) &&
+                            (log.find("src=UiResource") != std::string::npos);
+
+    printf("[CASE46 register_ui_resource_hudfix_4x_adapt] fgCb=%d regOn=%d regOff=%d stateCh=%d clean=%d hudFix=%d devRem=0x%08lX\n",
+           g_fgCbCount.load(), hasRegOn ? 1 : 0, hasRegOff ? 1 : 0, hasStateCh ? 1 : 0,
+           hasClean ? 1 : 0, hasHudFix ? 1 : 0, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || g_fgCbCount.load() < 30 ||
+            !hasRegOn || !hasRegOff || !hasStateCh || !hasClean || !hasHudFix) ? 46 : 0;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -5346,6 +5466,7 @@ int main(int argc, char** argv) {
         if (strcmp(c, "deferred_late_c2_no_g1_extra_sleep_5x") == 0) return case_deferred_late_c2_no_g1_extra_sleep_5x();
         if (strcmp(c, "adaptive_physical_capacity_anti_ratchet") == 0) return case_adaptive_physical_capacity_anti_ratchet();
         if (strcmp(c, "deferred_inverted_phase_persistence_and_rollback") == 0) return case_deferred_inverted_phase_persistence_and_rollback();
+        if (strcmp(c, "register_ui_resource_hudfix_4x_adapt") == 0) return case_register_ui_resource_hudfix_4x_adapt();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -5395,9 +5516,10 @@ int main(int argc, char** argv) {
         "deferred_burst_late_c2_no_echo_and_adapt_telemetry",
         "deferred_late_c2_no_g1_extra_sleep_5x",
         "adaptive_physical_capacity_anti_ratchet",
-        "deferred_inverted_phase_persistence_and_rollback"
+        "deferred_inverted_phase_persistence_and_rollback",
+        "register_ui_resource_hudfix_4x_adapt"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (43 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (44 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

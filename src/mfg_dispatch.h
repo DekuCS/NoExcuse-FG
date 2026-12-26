@@ -459,8 +459,7 @@ static uint32_t dispatchFrameGenMfg(
                                   !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
     const bool needNoHudless2x  = (mult <= 2) &&
                                   !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                  !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
-                                  !g_mfg.larpPostHudActive;
+                                  !hasPostHudComposite();
     const bool needAntiGhost2x  = (mult <= 2) && isAntiGhostWanted();
     const bool needDiag         = g_mfg.pacingDiagEnabled;
 
@@ -682,8 +681,7 @@ static uint32_t dispatchFrameGenMfg(
                                !g_mfg.autoDisableHudless.load(std::memory_order_relaxed);
         const bool wantNoHudless2x = !adaptActiveFrame && (mult <= 2) &&
                                      !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                     !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
-                                     !g_mfg.larpPostHudActive;
+                                     !hasPostHudComposite();
         const bool wantAntiGhost2x = !adaptActiveFrame && (mult <= 2) && isAntiGhostWanted();
         if (wantMfg || wantScale || wantPsoOv || wantGuard || wantNoHudless2x || wantAntiGhost2x || g_mfg.pacingDiagEnabled) {
             if (!adaptActiveFrame) effMult = wantMfg ? mult : 2;

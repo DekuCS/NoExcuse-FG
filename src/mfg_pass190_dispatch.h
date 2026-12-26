@@ -362,8 +362,7 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
     if (!ps) return 0;
 
     // Prewarm HUD-FIX cs_5_0 asynchronously on the background thread (eliminates 31-35ms first-3X stall!)
-    if (g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && cp->fgDevice &&
-        (g_mfg.hasPresentCb.load(std::memory_order_acquire) || g_mfg.larpPostHudActive)) {
+    if (g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && cp->fgDevice && hasPostHudComposite()) {
         if (!g_mfg.hudPso && !g_mfg.hudDev) {
             ensureHudFixPipeline(cp->fgDevice);
         }
@@ -714,7 +713,7 @@ static bool tryFusedMultiDispatch(
     const bool hasT7 = (capT[6] != 0);
     if (!hasT7) capT[6] = capT[1]; // safe valid dummy SRV when HUDLess=NO
 
-    const bool postHudComposited = g_mfg.hasPresentCb.load(std::memory_order_acquire) || g_mfg.larpPostHudActive;
+    const bool postHudComposited = hasPostHudComposite();
     // Decide HUDLess=YES vs HUDLess=NO BEFORE lazy resource & PSO creation!
     const bool noHudlessNow = (!hasT7 || !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire)) &&
                               !postHudComposited;
@@ -979,8 +978,7 @@ static void STDMETHODCALLTYPE hook_MfgDispatch(ID3D12GraphicsCommandList* cl, UI
         else if (cp && cp->set8k.psoStock190 && g_mfg.curClPso == cp->set8k.psoStock190) ps = &cp->set8k;
         if (ps && g_mfg.curDispatchOut && !g_mfg.curDispatchAdaptive && g_mfg.curDispatchMult <= 2) {
             const bool noHudlessNow = !g_mfg.hudlessCurrentlyAttached.load(std::memory_order_acquire) &&
-                                      !g_mfg.hasPresentCb.load(std::memory_order_acquire) &&
-                                      !g_mfg.larpPostHudActive;
+                                      !hasPostHudComposite();
             auto psoFn = (matchedOv >= 0) ? g_mfg.clVtOverrides[matchedOv].origSetPSO.load(std::memory_order_acquire)
                                           : g_mfg.origSetPSO.load(std::memory_order_relaxed);
             ID3D12PipelineState* psoT50 = nullptr;
