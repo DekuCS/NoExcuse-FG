@@ -10,6 +10,7 @@
 #include <dxgi1_6.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <vector>
@@ -147,8 +148,11 @@ int main() {
     wc.hInstance = GetModuleHandleA(nullptr);
     wc.lpszClassName = "MfgTestWnd";
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "MfgTestWnd", "MFG Test", WS_OVERLAPPEDWINDOW, 40, 40, W, H, nullptr, nullptr, wc.hInstance, nullptr);
-    ShowWindow(hwnd, SW_SHOWNA);
+    int wx = 40, wy = 40;
+    if (const char* ex = getenv("MFG_TEST_X")) { char* end = nullptr; long v = strtol(ex, &end, 10); if (end && end != ex) wx = (int)v; }
+    if (const char* ey = getenv("MFG_TEST_Y")) { char* end = nullptr; long v = strtol(ey, &end, 10); if (end && end != ey) wy = (int)v; }
+    HWND hwnd = CreateWindowExA(0, "MfgTestWnd", "MFG Test", WS_OVERLAPPEDWINDOW, wx, wy, W, H, nullptr, nullptr, wc.hInstance, nullptr);
+    SetWindowPos(hwnd, HWND_BOTTOM, wx, wy, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     IDXGIFactory4* fac = nullptr; CreateDXGIFactory1(IID_PPV_ARGS(&fac));
     IDXGIAdapter1* ad = nullptr;
