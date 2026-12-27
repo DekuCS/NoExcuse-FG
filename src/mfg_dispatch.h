@@ -413,12 +413,21 @@ static uint32_t dispatchFrameGenMfg(
     if (g_mfg.directSwapChainMode.load(std::memory_order_acquire)) {
         if (out0) recordDirectGenOut(out0);
         const double targetOutFps = g_mfg.activeTargetOutFps.load(std::memory_order_relaxed);
+        const int    baseCapFps   = g_mfg.targetBaseFps.load(std::memory_order_relaxed);
         double vrrWaitMs = 0.0;
-        if (!isResetFrame && targetOutFps >= 30.0 && (mult >= 2 || wantAdaptiveNow) && g_mfg.qpcFreq.QuadPart > 0) {
+        const bool haveVrrCap  = (targetOutFps >= 30.0) && (mult >= 2 || wantAdaptiveNow);
+        const bool haveBaseCap = (baseCapFps >= 15);
+        if (!isResetFrame && (haveVrrCap || haveBaseCap) && g_mfg.qpcFreq.QuadPart > 0) {
             const double qpcMs = (double)g_mfg.qpcFreq.QuadPart / 1000.0;
-            const double minBaseDtMs  = wantAdaptiveNow
-                ? (1000.0 / targetOutFps)
-                : ((1000.0 * (double)mult) / targetOutFps);
+            double minBaseDtMs = 0.0;
+            if (haveVrrCap) {
+                minBaseDtMs = wantAdaptiveNow
+                    ? (1000.0 / targetOutFps)
+                    : ((1000.0 * (double)mult) / targetOutFps);
+            }
+            if (haveBaseCap) {
+                minBaseDtMs = std::max(minBaseDtMs, 1000.0 / (double)baseCapFps);
+            }
             const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
             const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
             LARGE_INTEGER curQ{};
@@ -821,9 +830,31 @@ static void setDlssgBridgeMode(bool active, int mult) {
         g_mfg.lastDlssgSlot.store(-1, std::memory_order_release);
         g_mfg.lastDlssgExtraCnt.store(0, std::memory_order_release);
     }
+    if (!active) {
+        g_mfg.liveBaseFps.store(0.0f, std::memory_order_relaxed);
+        g_mfg.liveOutFps.store(0.0f, std::memory_order_relaxed);
+    }
     if (active && mult >= 2 && mult <= 6) {
         g_mfg.multiplier.store(mult, std::memory_order_release);
     }
+}
+
+static void updateDlssgLiveFps(float baseFps, float outFps) {
+    g_mfg.liveBaseFps.store(baseFps, std::memory_order_relaxed);
+    g_mfg.liveOutFps.store(outFps, std::memory_order_relaxed);
+}
+
+static void setTargetBaseFps(int fps) {
+    const int clamped = (fps > 0) ? std::clamp(fps, 15, 360) : 0;
+    const int prev = g_mfg.targetBaseFps.exchange(clamped, std::memory_order_release);
+    if (prev != clamped) {
+        g_mfg.vrrNextProxyQpc = 0;
+        g_mfg.directVrrNextQpc = 0;
+    }
+}
+
+static bool hasActiveSwapChain() {
+    return (g_mfg.realSC != nullptr) || g_mfg.directSwapChainMode.load(std::memory_order_acquire);
 }
 
 static ID3D12Resource* getLastDlssgExtraFrame(int extraIdx) {
@@ -872,6 +903,11 @@ struct OptiFgSnapshot {
     float llSleepMs = 0.0f;
     int   llInFlight = 0;
     float adaptiveRatio = 0.0f;
+    int   hudlessStatus = 0;     // 0=Waiting, 1=YES, 2=NO(Fallback), 3=Check, 4=HUD-FIX(UiRes/Cb), 5=NO(Absent)
+    bool  hasUiResource = false;
+    bool  hudFixEnabled = true;
+    int   disableHudlessCfg = 0; // 0=Auto, 1=Force Off, 2=Keep
+    int   collectLogState = 0;   // 0=Idle, 1=Saving, 2=Saved, 3=Failed
 };
 
 static void getOptiUiSnapshot(OptiFgSnapshot& out) {
@@ -895,9 +931,73 @@ static void getOptiUiSnapshot(OptiFgSnapshot& out) {
     out.llSleepMs     = g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed);
     out.llInFlight    = g_mfg.qc.liveInFlight.load(std::memory_order_relaxed);
     out.adaptiveRatio = g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed);
+    const int hg = g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed);
+    const bool dispatched = (g_mfg.dispatchedFrameSeq.load(std::memory_order_relaxed) > 0);
+    out.hudlessStatus = (hg == 0 && dispatched) ? 5 : hg;
+    out.hasUiResource = g_mfg.hasUiResource.load(std::memory_order_relaxed);
+    out.hudFixEnabled = g_mfg.hudFixEnabled;
+    out.disableHudlessCfg = g_mfg.disableHudlessCfg.load(std::memory_order_relaxed);
+    out.collectLogState = g_mfg.tele.collectLogState.load(std::memory_order_relaxed);
 }
 
-static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree) {
+static bool triggerOptiCollectLog() {
+    OverlaySettings cfg{};
+    {
+        std::lock_guard<std::mutex> lk(g_mfg.cfgMtx);
+        cfg = g_mfg.uiCfg;
+    }
+    const int curMult = g_mfg.multiplier.load(std::memory_order_relaxed);
+    const int monHz   = g_mfg.cachedMonitorHz.load(std::memory_order_relaxed);
+    const int effHz   = (cfg.vrrMode == VRR_AUTO) ? (monHz >= 30 ? monHz : 144) : cfg.vrrManualHz;
+    const bool fgOn   = (g_mfg.dispatchedFrameSeq.load(std::memory_order_relaxed) > 0);
+
+    TelemetryEngine::CollectDiagSnapshot diag{};
+    diag.isDirectSc         = false;
+    diag.optiPluginHosted   = g_mfg.optiPluginHosted.load(std::memory_order_relaxed);
+    diag.tearFreeMailbox    = g_mfg.tearFreeMailbox.load(std::memory_order_relaxed);
+    diag.swapBufCount       = g_mfg.actualRealBufCount.load(std::memory_order_relaxed);
+    diag.hudFixActive       = (g_mfg.hudFixEnabled && !g_mfg.hudFixFailed);
+    diag.depthAwareLive     = g_mfg.depthAwareLive.load(std::memory_order_relaxed);
+    diag.haloGuardLive      = g_mfg.fgGuardLive.load(std::memory_order_relaxed);
+    diag.antiGhostLive      = g_mfg.antiGhostLive.load(std::memory_order_relaxed);
+    diag.hudlessGuardStatus = g_mfg.hudlessGuardStatus.load(std::memory_order_relaxed);
+    diag.hudlessGuardTrips  = g_mfg.hudlessGuardTrips;
+    diag.rdna2Int8Live      = g_mfg.activeRdna2Int8.load(std::memory_order_relaxed);
+    diag.neuralScalePct     = g_mfg.activeNeuralScalePct.load(std::memory_order_relaxed);
+    diag.totalPresents      = g_mfg.totalRealPresents.load(std::memory_order_relaxed);
+    diag.totalFgDispatches  = g_mfg.dispatchedFrameSeq.load(std::memory_order_relaxed);
+    diag.deviceRemovedHr    = S_OK; // Zero D3D12 calls inside OptiScaler UI callback
+    diag.llMode             = g_mfg.qc.mode.load(std::memory_order_relaxed);
+    diag.llActive           = g_mfg.qc.liveActive.load(std::memory_order_relaxed);
+    diag.llYieldedNative    = g_mfg.qc.yieldedToNativeAl2.load(std::memory_order_relaxed);
+    diag.llPath             = g_mfg.qc.activePath.load(std::memory_order_relaxed);
+    diag.llRenderLatMs      = g_mfg.qc.liveRenderLatencyMs.load(std::memory_order_relaxed);
+    diag.llSleepMs          = g_mfg.qc.liveSleepMs.load(std::memory_order_relaxed);
+    diag.llSafetyMarginMs   = g_mfg.qc.liveSafetyMarginMs.load(std::memory_order_relaxed);
+    diag.llInputTicks       = g_mfg.qc.inputTickCount.load(std::memory_order_relaxed);
+    diag.llStarves          = g_mfg.qc.starveCount.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_mfg.mtx);
+        for (const auto& kv : g_mfg.ctxPsos) {
+            if (!kv.second) continue;
+            for (uint32_t pi = 0; pi < EngineState::PSO_COUNT; ++pi) {
+                if (kv.second->set4k.psos[pi].load(std::memory_order_relaxed)) diag.pass190Cloned4k++;
+                if (kv.second->set8k.psos[pi].load(std::memory_order_relaxed)) diag.pass190Cloned8k++;
+            }
+            diag.pass190FailedMask4k |= kv.second->set4k.failedMask.load(std::memory_order_relaxed);
+            diag.pass190FailedMask8k |= kv.second->set8k.failedMask.load(std::memory_order_relaxed);
+        }
+    }
+    const float snapAdaptR = (cfg.selectedMode == MODE_DFG && cfg.dfgAdaptive)
+        ? g_mfg.liveAdaptiveRatio.load(std::memory_order_relaxed) : 0.0f;
+    return g_mfg.tele.triggerCollectLogSnapshot(
+        cfg.selectedMode, curMult, fgOn,
+        cfg.vrrMode, effHz, cfg.vrrManualHz, cfg.dfgAuto, cfg.dfgTargetFps, diag,
+        snapAdaptR, cfg.dfgAdaptive);
+}
+
+static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree,
+                                int hudFixOpt = -1, int disableHudlessOpt = -1) {
     OverlaySettings prevCfg{};
     int curMult = g_mfg.multiplier.load(std::memory_order_acquire);
     bool multChanged = false;
@@ -910,6 +1010,24 @@ static void applyOptiUiSettings(const OverlaySettings& newCfg, bool tearFree) {
             multChanged = true;
         }
         g_mfg.uiCfg = newCfg;
+    }
+    if (hudFixOpt >= 0) {
+        g_mfg.hudFixEnabled = (hudFixOpt != 0);
+    }
+    if (disableHudlessOpt >= 0 && disableHudlessOpt <= 2) {
+        const int prevDh = g_mfg.disableHudlessCfg.exchange(disableHudlessOpt, std::memory_order_acq_rel);
+        if (prevDh != disableHudlessOpt) {
+            if (disableHudlessOpt == 1) {
+                g_mfg.autoDisableHudless.store(true, std::memory_order_release);
+                g_mfg.hudlessGuardStatus.store(2, std::memory_order_release);
+            } else if (disableHudlessOpt == 2) {
+                g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+                g_mfg.hudlessGuardStatus.store(1, std::memory_order_release);
+            } else {
+                g_mfg.autoDisableHudless.store(false, std::memory_order_release);
+                g_mfg.hudlessGuardStatus.store(0, std::memory_order_release);
+            }
+        }
     }
     if (newCfg.llMode != prevCfg.llMode) {
         g_mfg.qc.setMode(newCfg.llMode);

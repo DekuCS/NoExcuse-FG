@@ -112,6 +112,9 @@ static inline void ngxSetUI(NgxParam* p, const char* k, unsigned int v) {
 static inline void ngxSetI(NgxParam* p, const char* k, int v) {
     if (p && p->vtbl && p->vtbl->SetI) p->vtbl->SetI(p, k, v);
 }
+static inline void ngxSetPtr(NgxParam* p, const char* k, void* v) {
+    if (p && p->vtbl && p->vtbl->SetPtr) p->vtbl->SetPtr(p, k, v);
+}
 
 // ---- Lightweight thread-safe NGX Parameter Bag (exact MSVC x64 reverse-overload vtable) ----
 struct NgxParamValue {
@@ -347,6 +350,10 @@ struct FfxCreateFGDesc {
     FfxDim2D      maxRenderSize;
     uint32_t      backBufferFormat;
 };
+struct FfxCreateFGHudlessDesc {
+    FfxDescHeader header;
+    uint32_t      hudlessBackBufferFormat;
+};
 struct FfxConfigureFGDesc {
     FfxDescHeader header;
     void*         swapChain;
@@ -446,6 +453,21 @@ static uint32_t dxgiToFfxFormat(DXGI_FORMAT fmt) {
         case DXGI_FORMAT_R32G32_UINT:             return 38u; // FFX_API_SURFACE_FORMAT_R32G32_UINT
         case DXGI_FORMAT_R8_SNORM:                return 39u; // FFX_API_SURFACE_FORMAT_R8_SNORM
         default:                                  return 10u; // FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM fallback
+    }
+}
+
+// AMD FSR 4.0.2 only interpolates HUDLess when its format precision group matches the backbuffer.
+static inline int ffxFormatPrecisionGroup(uint32_t ffxFmt) {
+    switch (ffxFmt) {
+        case 1u: case 3u: case 5u:             return 0; // 32-bit float
+        case 4u:                               return 1; // R16G16B16A16_FLOAT
+        case 9u: case 10u: case 13u: case 14u: return 2; // 8-bit UNORM/TYPELESS (RGBA8/BGRA8)
+        case 11u:                              return 3; // R8G8B8A8_SNORM
+        case 12u: case 15u:                    return 4; // 8-bit SRGB
+        case 16u:                              return 5; // R11G11B10_FLOAT
+        case 17u:                              return 6; // R10G10B10A2_UNORM
+        case 29u:                              return 7; // R9G9B9E5_SHAREDEXP
+        default:                               return -1;
     }
 }
 
@@ -618,6 +640,7 @@ struct BridgeState {
     uint32_t        ctxMaxRenderW = 0;
     uint32_t        ctxMaxRenderH = 0;
     DXGI_FORMAT     ctxFormat = DXGI_FORMAT_UNKNOWN;
+    uint32_t        ctxHudlessFfxFmt = 0;
     uint32_t        ctxFlags = 0;
     ID3D12Resource* g0Scratch = nullptr;
     uint32_t        g0ScratchW = 0;
@@ -625,11 +648,13 @@ struct BridgeState {
     DXGI_FORMAT     g0ScratchFmt = DXGI_FORMAT_UNKNOWN;
     uint64_t        frameIdSeq = 0;
     int64_t         lastEvalQpc = 0;
+    double          emaEvalDtMs = 0.0;
     LARGE_INTEGER   qpcFreq{};
     NVSDK_NGX_Handle handle{ 0x4E454647u }; // 'NEFG'
     bool            featureActive = false;
     bool            initialized = false;
     bool            copyMismatchLogged = false;
+    bool            hudlessMismatchLogged = false;
     uint32_t        lastFrameId = 0xFFFFFFFFu;
     uint32_t        lastMult = 2;
 };

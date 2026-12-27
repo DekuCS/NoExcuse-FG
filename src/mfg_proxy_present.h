@@ -432,16 +432,26 @@ static HRESULT handleProxyPresent(
         }
     }
 
-    // 6. Phase-Locked VRR / DFG Base-FPS Limiter (keeps output locked to targetOutFps with 0.00 ms jitter!)
+    // 6. Phase-Locked VRR / DFG / Base-FPS Limiter (keeps output locked with ~0.1-0.2 ms jitter on Game Thread!)
     //    In Fractional Adaptive mode, ONLY cap base FPS at 1.0x targetOutFps (never artificially crush base FPS down
     //    to targetOutFps / mult, so base stays uncapped and NoExcuse-QC stays 100% active!).
-    const bool capActive = fgOn && targetOutFps >= 30.0 && g_mfg.qpcFreq.QuadPart > 0 &&
-                           (cfg.selectedMode == MODE_DFG || curMult >= 2);
+    const int  baseCapFps  = g_mfg.targetBaseFps.load(std::memory_order_relaxed);
+    const bool haveVrrCap  = fgOn && targetOutFps >= 30.0 && (cfg.selectedMode == MODE_DFG || curMult >= 2);
+    const bool haveBaseCap = (baseCapFps >= 15);
+    const bool capActive   = (haveVrrCap || haveBaseCap) && g_mfg.qpcFreq.QuadPart > 0;
+    double capPeriodMs = 0.0;
     double vrrWaitMs = 0.0;
     if (capActive) {
-        const double minBaseDtMs  = adaptModeOn
-            ? (1000.0 / targetOutFps)
-            : ((1000.0 * (double)curMult) / targetOutFps);
+        double minBaseDtMs = 0.0;
+        if (haveVrrCap) {
+            minBaseDtMs = adaptModeOn
+                ? (1000.0 / targetOutFps)
+                : ((1000.0 * (double)curMult) / targetOutFps);
+        }
+        if (haveBaseCap) {
+            minBaseDtMs = std::max(minBaseDtMs, 1000.0 / (double)baseCapFps);
+        }
+        capPeriodMs = minBaseDtMs;
         const int64_t minTicks    = (int64_t)(minBaseDtMs * qpcMs);
         const double maxVrrWaitMs = std::clamp(minBaseDtMs * 1.25, 40.0, 125.0);
         LARGE_INTEGER curQ{};
@@ -605,7 +615,7 @@ static HRESULT handleProxyPresent(
     }
 
     // Stall profiler: log significant stalls (> stallLogThreshMs), and reset AMD's pacer ring only on major pauses (> stallResetThreshMs)
-    const double vrrPeriodMs = (capActive && targetOutFps >= 30.0) ? ((1000.0 * (double)curMult) / targetOutFps) : 0.0;
+    const double vrrPeriodMs = capActive ? capPeriodMs : 0.0;
     const double stallLogThreshMs   = std::max(65.0,  vrrPeriodMs * 1.45);
     const double stallResetThreshMs = std::max(120.0, vrrPeriodMs * 1.80);
     const bool isVrrDominated = capActive && (vrrWaitMs > 0.0) && (gameEngineMs < 4.0) && (dtMs <= std::max(stallResetThreshMs, vrrPeriodMs * 1.35));

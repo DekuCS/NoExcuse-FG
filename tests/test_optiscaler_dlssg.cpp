@@ -1288,6 +1288,80 @@ int main() {
                       "FazB.B7b.Hdr10AndBgra8Dlssg4x", msg);
         }
 
+        // ---- B7c: Streamline / Nvngx ABI conformance (Issue #14):
+        //   1) PopulateParameters_Impl exposes DLSSG.GetCurrentSettingsCallback & DLSSG.EstimateVRAMCallback
+        //   2) DLSSG.OutputReal receives real backbuffer copy (Streamline / DLSSG-via-Nvngx path)
+        //   3) DepthInverted=1 + CameraFar=+INF + CameraFOV=90 deg + CameraPos/Up/Right/Fwd + incompatible HUDLess
+        {
+            NgxParam* capBag = nullptr;
+            bool okCb = (ngx.GetCapabilityParameters(&capBag) == NGX_SUCCESS && capBag != nullptr);
+            void* pGetSettings = nullptr;
+            void* pEstVram = nullptr;
+            if (okCb) {
+                okCb &= (capBag->vtbl->GetPtr(capBag, "DLSSG.GetCurrentSettingsCallback", &pGetSettings) == NGX_SUCCESS && pGetSettings != nullptr);
+                okCb &= (capBag->vtbl->GetPtr(capBag, "DLSSG.EstimateVRAMCallback", &pEstVram) == NGX_SUCCESS && pEstVram != nullptr);
+            }
+            int mustCallEval = 0;
+            size_t estBytes = 0;
+            if (okCb) {
+                using PFN_GetSettings = NVSDK_NGX_Result(*)(NVSDK_NGX_Handle*, NgxParam*);
+                using PFN_EstVram = NVSDK_NGX_Result(*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t*);
+                NgxParam* outBag = nullptr;
+                okCb &= (ngx.AllocateParameters(&outBag) == NGX_SUCCESS && outBag != nullptr);
+                if (okCb) {
+                    okCb &= (reinterpret_cast<PFN_GetSettings>(pGetSettings)(handle, outBag) == NGX_SUCCESS);
+                    okCb &= (outBag->vtbl->GetI(outBag, "DLSSG.MustCallEval", &mustCallEval) == NGX_SUCCESS && mustCallEval == 1);
+                    ngx.DestroyParameters(outBag);
+                }
+                okCb &= (reinterpret_cast<PFN_EstVram>(pEstVram)(DISP_W, DISP_H, DISP_W, DISP_H, 28, 34, 39, 0, 0, &estBytes) == NGX_SUCCESS && estBytes > 0);
+            }
+            if (capBag) ngx.DestroyParameters(capBag);
+            char cbMsg[128];
+            snprintf(cbMsg, sizeof(cbMsg), "mustCallEval=%d estVramMB=%llu", mustCallEval, (unsigned long long)(estBytes / (1024ULL * 1024ULL)));
+            checkCond(okCb, "FazB.B7c.StreamlineCallbacks(GetSettings+EstimateVRAM)", cbMsg);
+
+            ID3D12Resource* texOutReal = gpu.createTex2D(DISP_W, DISP_H, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            bool okStreamline = (texOutReal != nullptr);
+            PixelStats stInterp{}, stReal{};
+            for (int f = 1; f <= 3 && okStreamline; ++f) {
+                // Bright green scene so OutputReal readback can verify exact copy
+                okStreamline &= uploadDispInputs(100 + f, 20, 210, 40, 40, 240, 60, false, false);
+                const UINT fid = frameSeq++;
+                for (UINT idx = 1; idx <= 2; ++idx) {
+                    setupCommonNgxEvalParams(&mockParam, texBackbuffer, texOutUav, texDepthDisp, texMvDisp, texOutIncompatFmt,
+                                             DISP_W, DISP_H, DISP_W, DISP_H, 2u, idx, fid, (f == 1) ? 1u : 0u);
+                    mockParam.vtbl->SetD3D12(&mockParam, "DLSSG.OutputReal", texOutReal);
+                    ngxSetUI(&mockParam, "DLSSG.DepthInverted", 1u);
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraNear", 0.1f);
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraFar", INFINITY);
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraFOV", 90.0f); // degrees -> must convert to rad
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraPosX", 10.0f);
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraUpZ", 1.0f);
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraRightY", 1.0f);
+                    mockParam.vtbl->SetF(&mockParam, "DLSSG.CameraFwdX", 1.0f);
+                    okStreamline &= evalOnce(&mockParam, texOutUav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                             true, (f == 3 && idx == 1), &stInterp);
+                }
+            }
+            if (okStreamline && texOutReal) {
+                okStreamline &= gpu.readbackRgba8Stats(texOutReal, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, stReal);
+            }
+            if (texOutReal) texOutReal->Release();
+            char slMsg[192];
+            snprintf(slMsg, sizeof(slMsg), "interp_nz=%llu real_rgb=(%.0f,%.0f,%.0f) devRem=0x%08lX",
+                     (unsigned long long)stInterp.nonZeroPixels,
+                     stReal.avgR, stReal.avgG, stReal.avgB,
+                     gpu.dev->GetDeviceRemovedReason());
+            checkCond(okStreamline &&
+                      stInterp.nonZeroPixels > (stInterp.totalPixels / 2) &&
+                      stReal.nonZeroPixels > (stReal.totalPixels / 2) &&
+                      stReal.avgG > 160.0 && stReal.avgR < 80.0 &&
+                      SUCCEEDED(gpu.dev->GetDeviceRemovedReason()),
+                      "FazB.B7c.StreamlineOutputReal+InfDepth+IncompatHudless", slMsg);
+        }
+
         // ---- B8: ReleaseFeature -> Shutdown1 -> 4-arg Init/Shutdown -> FreeLibrary (DLL_PROCESS_DETACH) ----
         NVSDK_NGX_Result rRel = ngx.ReleaseFeature(handle);
         NVSDK_NGX_Result rShut1 = ngx.Shutdown1(gpu.dev);

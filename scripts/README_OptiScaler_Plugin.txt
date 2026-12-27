@@ -11,7 +11,8 @@ Quick Install (3 Steps):
 3. Launch the game and open the OptiScaler menu (Insert):
    - Frame Gen -> FSR FG Provider = NoExcuse-FG
    - Frame Gen -> Frame Gen = On
-   - Use the "NoExcuse-FG" tab on the left to switch 2x-6x / Auto and guards!
+   - Use the "NoExcuse-FG" tab on the left to switch 2x-6x / Auto, guards, HUD-FIX, and click "Collect Log" when reporting issues!
+   - Tip: If the "NoExcuse-FG" tab shows "HUDLess: NO", enable OptiScaler's HudFix / Extended HudFix for cleanest HUD & character edges.
 
 Uninstall:
 - Delete the folder: OptiScaler\custom\NoExcuse-FG

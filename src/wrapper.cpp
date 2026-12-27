@@ -22,7 +22,7 @@
 #include "optiscaler_plugin.h"
 #include "dlssg_bridge.h"
 
-static constexpr const char* kProductVersion = "1.7.1";
+static constexpr const char* kProductVersion = "1.7.2-preview.1";
 
 // Native Windows/Wine RtlDecompressBufferEx (built into ntdll.dll) for local user-generated shader packs
 // Supports RAW uncompressed (compSize == rawSize), LZNT1 (0x0002, Windows + Wine/Proton), and legacy XPRESS_HUFF (0x0004, Windows).
@@ -340,6 +340,10 @@ static void shutdownWinmmHighResTimer() {
 
 static void pacingWaitTargetFps() {
     if (g_cfgTargetBaseFps <= 0 || g_qpcFreq.QuadPart <= 0) return;
+    // When our SwapChain hook is active, Base FPS Cap runs smoothly on the Game Thread via hybridWaitUntil
+    // inside mfg_proxy_present.h / mfg_dispatch.h (never stall AMD's Presenter thread inside ffxDispatch!).
+    if (mfg::hasActiveSwapChain()) return;
+    initWinmmHighResTimer();
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     const int64_t intervalTicks = (int64_t)((double)g_qpcFreq.QuadPart / (double)g_cfgTargetBaseFps);
@@ -347,8 +351,8 @@ static void pacingWaitTargetFps() {
         g_pacerNextQpc.QuadPart = now.QuadPart + intervalTicks;
         return;
     }
-    // If we fell behind by more than 1.5 frame intervals (e.g. loading screen / hitch), resync cleanly
-    if (now.QuadPart > g_pacerNextQpc.QuadPart + intervalTicks + (intervalTicks >> 1)) {
+    const int64_t maxCatchupTicks = std::min<int64_t>(intervalTicks / 16, g_qpcFreq.QuadPart / 1000LL);
+    if (now.QuadPart > g_pacerNextQpc.QuadPart + maxCatchupTicks) {
         g_pacerNextQpc.QuadPart = now.QuadPart + intervalTicks;
         return;
     }
@@ -610,6 +614,7 @@ static void ensureLoaded() {
         if (g_cfgFrameGenMultiplier > 6) g_cfgFrameGenMultiplier = 6;
         if (g_cfgTargetBaseFps < 0) g_cfgTargetBaseFps = 0;
         if (g_cfgTargetBaseFps > 360) g_cfgTargetBaseFps = 360;
+        mfg::setTargetBaseFps(g_cfgTargetBaseFps);
 
         mfg::OverlaySettings initOverlayCfg{};
         initOverlayCfg.selectedMode = g_cfgFrameGenMultiplier;
@@ -672,7 +677,7 @@ static void ensureLoaded() {
         }
         char exePath[MAX_PATH] = {};
         GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-        const char* kBanner = "NoExcuse v1.7.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
+        const char* kBanner = "NoExcuse v1.7.2-preview.1 (noexcuse-fg | RDNA-MLFG-MFG-6X)";
         const char* modeLabel = g_zeroTouchMode
             ? "ZERO-TOUCH-MONOLITHIC"
             : (g_monolithicMode ? "MONOLITHIC(amd_fidelityfx_dx12)" : "MODULAR(framegeneration)");
@@ -2317,6 +2322,8 @@ static void optiFgDrawTab(void*) {
     mfg::getOptiUiSnapshot(snap);
     mfg::OverlaySettings cfg = snap.cfg;
     bool tearFree = snap.tearFree;
+    bool hudFix = snap.hudFixEnabled;
+    int32_t dhMode = std::clamp(snap.disableHudlessCfg, 0, 2);
     bool changed = false;
 
     if (OPTI_API_HAS(api, Section)) {
@@ -2347,23 +2354,50 @@ static void optiFgDrawTab(void*) {
         api->TextDisabled(stBuf);
     }
 
+    // Live HUDLess diagnostic badge & OptiScaler Extended HudFix hint (Issue #11)
+    if (snap.hudlessStatus == 2 || snap.hudlessStatus == 5) {
+        const char* warnTxt = (snap.hudlessStatus == 2)
+            ? "HUDLess: NO (Fallback) — Enable OptiScaler HudFix / Extended HudFix for cleanest edges & HUD"
+            : "HUDLess: NO (Not Provided) — Enable OptiScaler HudFix / Extended HudFix for cleanest edges & HUD";
+        if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.98f, 0.74f, 0.24f, 1.0f, warnTxt);
+        else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled(warnTxt);
+    } else if (snap.hudlessStatus == 1) {
+        if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.36f, 0.90f, 0.56f, 1.0f, "HUDLess: YES (Clean Native Pipeline)");
+        else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled("HUDLess: YES (Clean Native Pipeline)");
+    } else if (snap.hudlessStatus == 4) {
+        const char* fixTxt = snap.hasUiResource
+            ? "HUDLess: HUD-FIX Active (RegisterUiResourceDX12)"
+            : "HUDLess: HUD-FIX Active (PresentCallback)";
+        if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.45f, 0.84f, 0.98f, 1.0f, fixTxt);
+        else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled(fixTxt);
+    }
+
     const char* fgModes[6] = { "Auto (Adaptive / Dynamic)", "2x", "3x", "4x", "5x", "6x" };
     int32_t fgIdx = (cfg.selectedMode == mfg::MODE_DFG) ? 0 : std::clamp(cfg.selectedMode - 1, 1, 5);
-    if (OPTI_API_HAS(api, Combo) && api->Combo("FG Mode##ne_fg_mode", &fgIdx, fgModes, 6, nullptr)) {
+    if (snap.dlssgBridge) {
+        int32_t liveIdx = std::clamp(snap.activeMult - 1, 1, 5);
+        if (OPTI_API_HAS(api, Disabled)) api->Disabled(true);
+        if (OPTI_API_HAS(api, Combo)) api->Combo("FG Mode##ne_fg_mode", &liveIdx, fgModes, 6, nullptr);
+        if (OPTI_API_HAS(api, Disabled)) api->Disabled(false);
+        if (OPTI_API_HAS(api, SameLine)) api->SameLine();
+        if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.58f, 0.78f, 0.98f, 1.0f, "Controlled by OptiScaler DLSSG");
+        else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled("Controlled by OptiScaler DLSSG");
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("In DLSSG / FlipMeter mode, set the multiplier in OptiScaler's Frame Generation -> DLSSG Settings.");
+        }
+    } else if (OPTI_API_HAS(api, Combo) && api->Combo("FG Mode##ne_fg_mode", &fgIdx, fgModes, 6, nullptr)) {
         cfg.selectedMode = (fgIdx == 0) ? mfg::MODE_DFG : (fgIdx + 1);
         if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "FgMode", cfg.selectedMode);
         changed = true;
     }
 
-    if (cfg.selectedMode == mfg::MODE_DFG) {
-        if (!snap.dlssgBridge) {
-            const char* autoModes[2] = { "Adaptive (Fractional 1.0x-6.0x)", "Tier (Integer 2x-6x)" };
-            int32_t amIdx = cfg.dfgAdaptive ? 0 : 1;
-            if (OPTI_API_HAS(api, Combo) && api->Combo("Auto Mode##ne_fg_dfg_adapt", &amIdx, autoModes, 2, nullptr)) {
-                cfg.dfgAdaptive = (amIdx == 0);
-                if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
-                changed = true;
-            }
+    if (!snap.dlssgBridge && cfg.selectedMode == mfg::MODE_DFG) {
+        const char* autoModes[2] = { "Adaptive (Fractional 1.0x-6.0x)", "Tier (Integer 2x-6x)" };
+        int32_t amIdx = cfg.dfgAdaptive ? 0 : 1;
+        if (OPTI_API_HAS(api, Combo) && api->Combo("Auto Mode##ne_fg_dfg_adapt", &amIdx, autoModes, 2, nullptr)) {
+            cfg.dfgAdaptive = (amIdx == 0);
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAdaptive", cfg.dfgAdaptive);
+            changed = true;
         }
         if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Auto Target Monitor Hz##ne_fg_dfg_auto", &cfg.dfgAuto)) {
             if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "DfgAuto", cfg.dfgAuto);
@@ -2381,36 +2415,43 @@ static void optiFgDrawTab(void*) {
 
     if (OPTI_API_HAS(api, Section)) api->Section("VRR Cap & Presentation");
 
-    const char* vrrItems[3] = { "Manual Hz", "Auto (Monitor Hz)", "Off (Uncapped)" };
-    int32_t vrrIdx = std::clamp(cfg.vrrMode, 0, 2);
-    if (OPTI_API_HAS(api, Combo) && api->Combo("VRR Cap##ne_fg_vrr", &vrrIdx, vrrItems, 3, nullptr)) {
-        cfg.vrrMode = vrrIdx;
-        if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
-        changed = true;
-    }
-    if (cfg.vrrMode == mfg::VRR_MANUAL) {
-        int32_t mhz = cfg.vrrManualHz;
-        if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 30, 360, "%d Hz")) {
-            cfg.vrrManualHz = mhz;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
+    if (snap.dlssgBridge) {
+        if (OPTI_API_HAS(api, TextDisabled)) {
+            api->TextDisabled("SwapChain pacing & frame limit are managed by OptiScaler / FlipMeter in DLSSG mode.");
+        }
+    } else {
+        const char* vrrItems[3] = { "Manual Hz", "Auto (Monitor Hz)", "Off (Uncapped)" };
+        int32_t vrrIdx = std::clamp(cfg.vrrMode, 0, 2);
+        if (OPTI_API_HAS(api, Combo) && api->Combo("VRR Cap##ne_fg_vrr", &vrrIdx, vrrItems, 3, nullptr)) {
+            cfg.vrrMode = vrrIdx;
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "VrrMode", vrrIdx);
             changed = true;
         }
-    }
-    {
-        int32_t baseCap = g_cfgTargetBaseFps;
-        if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Base FPS Cap (0=Off)##ne_fg_basecap", &baseCap, 0, 240, baseCap > 0 ? "%d Base FPS" : "Off")) {
-            g_cfgTargetBaseFps = std::clamp(baseCap, 0, 360);
-            g_pacerNextQpc.QuadPart = 0;
-            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
+        if (cfg.vrrMode == mfg::VRR_MANUAL) {
+            int32_t mhz = cfg.vrrManualHz;
+            if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Manual VRR Hz##ne_fg_vrr_hz", &mhz, 30, 360, "%d Hz")) {
+                cfg.vrrManualHz = mhz;
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "ManualVrrHz", mhz);
+                changed = true;
+            }
+        }
+        {
+            int32_t baseCap = g_cfgTargetBaseFps;
+            if (OPTI_API_HAS(api, SliderInt) && api->SliderInt("Base FPS Cap (0=Off)##ne_fg_basecap", &baseCap, 0, 240, baseCap > 0 ? "%d Base FPS" : "Off")) {
+                g_cfgTargetBaseFps = std::clamp(baseCap, 0, 360);
+                g_pacerNextQpc.QuadPart = 0;
+                mfg::setTargetBaseFps(g_cfgTargetBaseFps);
+                if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "TargetBaseFps", g_cfgTargetBaseFps);
+                changed = true;
+            }
+            if (OPTI_API_HAS(api, ItemTooltip)) {
+                api->ItemTooltip("Game-thread pacer-synced frame limiter (0 = Off). Prefer NoExcuse-FG VRR Cap or Base FPS Cap over OptiScaler's Frame Rate Limit for lowest latency & smooth 1/N pacing.");
+            }
+        }
+        if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Tear-Free Mailbox##ne_fg_tearfree", &tearFree)) {
+            if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
             changed = true;
         }
-        if (OPTI_API_HAS(api, ItemTooltip)) {
-            api->ItemTooltip("Pacer-synced frame limiter (0 = Off). Prefer NoExcuse-FG VRR Cap or Base FPS Cap over OptiScaler's Frame Rate Limit for lowest latency & smooth 1/N pacing.");
-        }
-    }
-    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("Tear-Free Mailbox##ne_fg_tearfree", &tearFree)) {
-        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "TearFree", tearFree);
-        changed = true;
     }
 
     if (OPTI_API_HAS(api, Section)) api->Section("Image Quality Guards (Opt-In)");
@@ -2497,8 +2538,45 @@ static void optiFgDrawTab(void*) {
         }
     }
 
+    if (OPTI_API_HAS(api, Section)) api->Section("HUD & Diagnostics");
+    if (OPTI_API_HAS(api, Checkbox) && api->Checkbox("HUD-FIX (3x-6x UI Transfer)##ne_fg_hudfix", &hudFix)) {
+        if (OPTI_API_HAS(api, SetBool)) api->SetBool(plugin, "HudFix", hudFix);
+        changed = true;
+    }
+    if (OPTI_API_HAS(api, ItemTooltip)) {
+        api->ItemTooltip("Transfers UI onto 3x-6x extra frames for games using PresentCallback or RegisterUiResourceDX12.");
+    }
+    {
+        const char* dhItems[3] = { "Auto (Guard)", "Force Off (Use Present)", "Keep Game HUDLess" };
+        if (OPTI_API_HAS(api, Combo) && api->Combo("HUDLess Mode##ne_fg_dh", &dhMode, dhItems, 3, nullptr)) {
+            if (OPTI_API_HAS(api, SetInt)) api->SetInt(plugin, "DisableHudless", dhMode);
+            changed = true;
+        }
+        if (OPTI_API_HAS(api, ItemTooltip)) {
+            api->ItemTooltip("Auto detects all-black/broken HUDLess buffers automatically. Keep forces game HUDLess untouched.");
+        }
+    }
+    if (OPTI_API_HAS(api, Button) && api->Button("Collect Log##ne_fg_collectlog")) {
+        mfg::triggerOptiCollectLog();
+    }
+    if (OPTI_API_HAS(api, ItemTooltip)) {
+        api->ItemTooltip("Creates a single NoExcuse_Diag_*.zip support bundle in the game folder (async, zero stutter).");
+    }
+    if (snap.collectLogState > 0) {
+        if (OPTI_API_HAS(api, SameLine)) api->SameLine();
+        if (snap.collectLogState == 1) {
+            if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled("Saving...");
+        } else if (snap.collectLogState == 2) {
+            if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.36f, 0.90f, 0.56f, 1.0f, "Saved!");
+            else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled("Saved!");
+        } else if (snap.collectLogState == 3) {
+            if (OPTI_API_HAS(api, TextColored)) api->TextColored(0.96f, 0.36f, 0.36f, 1.0f, "Failed");
+            else if (OPTI_API_HAS(api, TextDisabled)) api->TextDisabled("Failed");
+        }
+    }
+
     if (changed) {
-        mfg::applyOptiUiSettings(cfg, tearFree);
+        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode);
     }
 
     if (OPTI_API_HAS(api, Spacing)) api->Spacing();
@@ -2518,6 +2596,8 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
     mfg::getOptiUiSnapshot(snap);
     mfg::OverlaySettings cfg = snap.cfg;
     bool tearFree = snap.tearFree;
+    bool hudFix = snap.hudFixEnabled;
+    int32_t dhMode = std::clamp(snap.disableHudlessCfg, 0, 2);
     bool loadedAny = false;
 
     if (OPTI_API_HAS(api, GetInt)) {
@@ -2537,7 +2617,9 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
         if (v < 0 || v > 3) v = api->GetInt(plugin, "NoExcuseLL", -999);
         if (v >= 0 && v <= 3) { cfg.llMode = v; loadedAny = true; }
         v = api->GetInt(plugin, "TargetBaseFps", -999);
-        if (v >= 0 && v <= 360) { g_cfgTargetBaseFps = v; g_pacerNextQpc.QuadPart = 0; }
+        if (v >= 0 && v <= 360) { g_cfgTargetBaseFps = v; g_pacerNextQpc.QuadPart = 0; mfg::setTargetBaseFps(v); }
+        v = api->GetInt(plugin, "DisableHudless", -999);
+        if (v >= 0 && v <= 2) { dhMode = v; loadedAny = true; }
     }
     if (OPTI_API_HAS(api, GetBool)) {
         bool b = api->GetBool(plugin, "DfgAuto", cfg.dfgAuto);
@@ -2552,9 +2634,11 @@ bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin) {
         if (b != cfg.fgGuard) { cfg.fgGuard = b; loadedAny = true; }
         b = api->GetBool(plugin, "AntiGhost", cfg.antiGhost);
         if (b != cfg.antiGhost) { cfg.antiGhost = b; loadedAny = true; }
+        b = api->GetBool(plugin, "HudFix", hudFix);
+        if (b != hudFix) { hudFix = b; loadedAny = true; }
     }
     if (loadedAny) {
-        mfg::applyOptiUiSettings(cfg, tearFree);
+        mfg::applyOptiUiSettings(cfg, tearFree, hudFix ? 1 : 0, dhMode);
     }
 
     bool ok = api->RegisterTab(plugin, "NoExcuse-FG", "FSR 4 ML Frame Generation (Auto / 2x-6x)", &optiFgDrawTab, nullptr);
@@ -2583,10 +2667,31 @@ static void dlssgDestroyFfxCtxLocked() {
     dlssg_bridge::g_dlssg.ctxMaxRenderW = 0;
     dlssg_bridge::g_dlssg.ctxMaxRenderH = 0;
     dlssg_bridge::g_dlssg.ctxFormat = DXGI_FORMAT_UNKNOWN;
+    dlssg_bridge::g_dlssg.ctxHudlessFfxFmt = 0;
     dlssg_bridge::g_dlssg.ctxFlags = 0;
     dlssg_bridge::g_dlssg.copyMismatchLogged = false;
+    dlssg_bridge::g_dlssg.hudlessMismatchLogged = false;
+    dlssg_bridge::g_dlssg.emaEvalDtMs = 0.0;
     dlssg_bridge::releaseScratchLocked();
     mfg::setDlssgBridgeMode(false, 2);
+}
+
+static dlssg_bridge::NVSDK_NGX_Result dlssgGetCurrentSettingsCb(
+    dlssg_bridge::NVSDK_NGX_Handle* InHandle,
+    dlssg_bridge::NgxParam* InParameters)
+{
+    if (!InHandle || !InParameters) return dlssg_bridge::NGX_FAIL_INVALID_PARAM;
+    dlssg_bridge::ngxSetI(InParameters, "DLSSG.MustCallEval", 1);
+    dlssg_bridge::ngxSetI(InParameters, "DLSSG.BurstCaptureRunning", 0);
+    return dlssg_bridge::NGX_SUCCESS;
+}
+
+static dlssg_bridge::NVSDK_NGX_Result dlssgEstimateVramCb(
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    size_t* EstimatedSize)
+{
+    if (EstimatedSize) *EstimatedSize = 300ULL * 1024ULL * 1024ULL;
+    return dlssg_bridge::NGX_SUCCESS;
 }
 
 dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_Ext(
@@ -2668,6 +2773,8 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_PopulateParameters_Impl(dlssg_bri
     dlssg_bridge::ngxSetI(InParameters, "FrameGeneration.NeedsUpdatedDriver", 0);
     dlssg_bridge::ngxSetI(InParameters, "FrameGeneration.FeatureInitResult", 1);
     dlssg_bridge::ngxSetUI(InParameters, "DLSSG.MultiFrameCountMax", 5u); // 2x..6x FlipMeter support
+    dlssg_bridge::ngxSetPtr(InParameters, "DLSSG.GetCurrentSettingsCallback", reinterpret_cast<void*>(&dlssgGetCurrentSettingsCb));
+    dlssg_bridge::ngxSetPtr(InParameters, "DLSSG.EstimateVRAMCallback", reinterpret_cast<void*>(&dlssgEstimateVramCb));
     return dlssg_bridge::NGX_SUCCESS;
 }
 
@@ -2705,7 +2812,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_DestroyParameters(dlssg_bridge::N
 }
 
 dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(
-    ID3D12GraphicsCommandList* /*InCmdList*/,
+    ID3D12GraphicsCommandList* InCmdList,
     uint32_t InFeatureID,
     dlssg_bridge::NgxParam* InParameters,
     dlssg_bridge::NVSDK_NGX_Handle** OutHandle)
@@ -2715,6 +2822,14 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(
         return dlssg_bridge::NGX_FAIL_FEATURE_UNSUPP;
     }
     std::lock_guard<std::mutex> lk(dlssg_bridge::g_dlssg.mtx);
+    if ((!dlssg_bridge::g_dlssg.initialized || !dlssg_bridge::g_dlssg.device) && InCmdList) {
+        ID3D12Device* dev = nullptr;
+        if (SUCCEEDED(InCmdList->GetDevice(IID_PPV_ARGS(&dev))) && dev) {
+            dlssg_bridge::g_dlssg.device = dev; // owns ref from GetDevice
+            QueryPerformanceFrequency(&dlssg_bridge::g_dlssg.qpcFreq);
+            dlssg_bridge::g_dlssg.initialized = true;
+        }
+    }
     if (!dlssg_bridge::g_dlssg.initialized || !dlssg_bridge::g_dlssg.device) {
         return dlssg_bridge::NGX_FAIL_NOT_INITIALIZED;
     }
@@ -2722,8 +2837,10 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(
     if (InParameters) dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferFormat", bbFmt, 0u);
     dlssg_bridge::g_dlssg.featureActive = true;
     dlssg_bridge::g_dlssg.copyMismatchLogged = false;
+    dlssg_bridge::g_dlssg.hudlessMismatchLogged = false;
     dlssg_bridge::g_dlssg.lastFrameId = 0xFFFFFFFFu;
     dlssg_bridge::g_dlssg.lastEvalQpc = 0;
+    dlssg_bridge::g_dlssg.emaEvalDtMs = 0.0;
     *OutHandle = &dlssg_bridge::g_dlssg.handle;
     logMsg("[RDNA-MLFG] DLSSG-BRIDGE: NVSDK_NGX_D3D12_CreateFeature OK (fmt=%u, handle=0x%X)\n",
            bbFmt, dlssg_bridge::g_dlssg.handle.Id);
@@ -2755,6 +2872,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
 
     ID3D12Resource* backbuffer = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.Backbuffer");
     ID3D12Resource* output     = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.OutputInterpolated");
+    ID3D12Resource* outputReal = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.OutputReal");
     ID3D12Resource* depth      = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.Depth");
     ID3D12Resource* mvecs      = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.MVecs");
     ID3D12Resource* hudless    = dlssg_bridge::ngxGetRes(InParameters, "DLSSG.HUDLess");
@@ -2802,6 +2920,16 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                    (unsigned long long)srcD.Width, srcD.Height, (unsigned)srcD.Format,
                    (unsigned long long)outDesc.Width, outDesc.Height, (unsigned)outDesc.Format);
         }
+        if (outputReal && outputReal != backbuffer) {
+            const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
+            const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                : D3D12_RESOURCE_STATE_COMMON;
+            dlssg_bridge::safeCopyTexture(
+                InCmdList,
+                outputReal, realState, realState,
+                backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         return dlssg_bridge::NGX_SUCCESS;
     }
 
@@ -2817,15 +2945,45 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecJittered", mvJitter, 0u);
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.MvecDilated", mvDilated, 0u);
 
-    float camNear = 0.1f, camFar = 1000.0f, camFov = 1.0472f;
+    float camNear = 0.1f, camFar = 1000.0f, camFov = 0.0f;
     float jitX = 0.0f, jitY = 0.0f, mvScaleX = 1.0f, mvScaleY = 1.0f;
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraNear", camNear, 0.1f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFar", camFar, 1000.0f);
-    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFOV", camFov, 1.0472f);
+    dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFOV", camFov, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.JitterOffsetX", jitX, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.JitterOffsetY", jitY, 0.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.MvecScaleX", mvScaleX, 1.0f);
     dlssg_bridge::ngxGetF(InParameters, "DLSSG.MvecScaleY", mvScaleY, 1.0f);
+
+    // Match OptiScaler Nvngx_FFX FOV & infinite-depth handling:
+    // - Games/Streamline may pass FOV in degrees (> 10.0) or 0.0 (fallback 90 deg -> radians).
+    // - CameraFar == 0 or +inf indicates infinite far plane; FSR requires finite cameraFar > cameraNear!
+    if (camFov <= 0.001f || !std::isfinite(camFov)) camFov = 90.0f;
+    if (camFov > 10.0f) camFov *= 0.017453292519943295f; // deg -> rad
+
+    const bool infDepth = (camNear != 0.0f && (camFar == 0.0f || !std::isfinite(camFar))) ||
+                          !std::isfinite(camFar) || camFar > 1e10f;
+    if (infDepth) {
+        camFar = (std::isfinite(camNear) && camNear > 0.0f) ? (camNear + 1.0f) : 1.1f;
+    }
+
+    // Validate HUDLess precision group compatibility (matches OptiScaler Nvngx_FFX / AMD FFX requirements)
+    const uint32_t bbFfxFmt = dlssg_bridge::dxgiToFfxFormat(dispFmt);
+    uint32_t hudlessFfxFmt = 0u;
+    if (hudless) {
+        const uint32_t hFmt = dlssg_bridge::dxgiToFfxFormat(hudless->GetDesc().Format);
+        const int hGrp = dlssg_bridge::ffxFormatPrecisionGroup(hFmt);
+        if (hGrp != -1 && hGrp == dlssg_bridge::ffxFormatPrecisionGroup(bbFfxFmt)) {
+            hudlessFfxFmt = (hFmt != bbFfxFmt) ? hFmt : 0u;
+        } else {
+            if (!dlssg_bridge::g_dlssg.hudlessMismatchLogged) {
+                dlssg_bridge::g_dlssg.hudlessMismatchLogged = true;
+                logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Ignoring incompatible HUDLess format ffx=%u (backbuffer ffx=%u)\n",
+                       hFmt, bbFfxFmt);
+            }
+            hudless = nullptr;
+        }
+    }
 
     // Determine render resolution (for maxRenderSize & PrepareV2) and whether MVs are at display resolution.
     // OptiScaler FlipMeterFG_Dx12 / Nvngx_FFX use exact keys "DLSSG.MVecsSubrectWidth"/"Height" (capital V, plural s),
@@ -2861,7 +3019,6 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         dispResMVs = (mvDilated != 0u);
     }
 
-    const bool infDepth = !std::isfinite(camFar) || camFar > 1e10f;
     uint32_t fgFlags = 0u;
     if (hdrFlag)    fgFlags |= (1u << 1); // FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE
     if (dispResMVs) fgFlags |= (1u << 2); // FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
@@ -2879,6 +3036,7 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         dlssg_bridge::g_dlssg.ctxMaxRenderW < wantMaxRenderW ||
         dlssg_bridge::g_dlssg.ctxMaxRenderH < wantMaxRenderH ||
         dlssg_bridge::g_dlssg.ctxFormat != dispFmt ||
+        dlssg_bridge::g_dlssg.ctxHudlessFfxFmt != hudlessFfxFmt ||
         dlssg_bridge::g_dlssg.ctxFlags  != fgFlags)
     {
         dlssgDestroyFfxCtxLocked();
@@ -2886,13 +3044,20 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         be.header.type = 0x00000002ULL; // FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12
         be.device = dlssg_bridge::g_dlssg.device;
 
+        dlssg_bridge::FfxCreateFGHudlessDesc hdesc{};
         dlssg_bridge::FfxCreateFGDesc cdesc{};
         cdesc.header.type = 0x00020001ULL; // FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION
         cdesc.header.pNext = &be.header;
+        if (hudlessFfxFmt != 0u) {
+            hdesc.header.type = 0x00020009ULL; // FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS
+            hdesc.header.pNext = cdesc.header.pNext;
+            hdesc.hudlessBackBufferFormat = hudlessFfxFmt;
+            cdesc.header.pNext = &hdesc.header;
+        }
         cdesc.flags = fgFlags;
         cdesc.displaySize = { dispW, dispH };
         cdesc.maxRenderSize = { wantMaxRenderW, wantMaxRenderH };
-        cdesc.backBufferFormat = dlssg_bridge::dxgiToFfxFormat(dispFmt);
+        cdesc.backBufferFormat = bbFfxFmt;
 
         ffxReturnCode_t crc = ffxCreateContext(
             &dlssg_bridge::g_dlssg.ffxCtx,
@@ -2903,14 +3068,15 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                    (unsigned)crc, dispW, dispH, (unsigned)dispFmt);
             return dlssg_bridge::NGX_FAIL_UNABLE_TO_INIT;
         }
-        dlssg_bridge::g_dlssg.ctxWidth      = dispW;
-        dlssg_bridge::g_dlssg.ctxHeight     = dispH;
-        dlssg_bridge::g_dlssg.ctxMaxRenderW = wantMaxRenderW;
-        dlssg_bridge::g_dlssg.ctxMaxRenderH = wantMaxRenderH;
-        dlssg_bridge::g_dlssg.ctxFormat     = dispFmt;
-        dlssg_bridge::g_dlssg.ctxFlags      = fgFlags;
-        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Created pure-compute MLFG context %ux%u (maxRender=%ux%u) fmt=%u flags=0x%X\n",
-               dispW, dispH, wantMaxRenderW, wantMaxRenderH, (unsigned)dispFmt, fgFlags);
+        dlssg_bridge::g_dlssg.ctxWidth         = dispW;
+        dlssg_bridge::g_dlssg.ctxHeight        = dispH;
+        dlssg_bridge::g_dlssg.ctxMaxRenderW    = wantMaxRenderW;
+        dlssg_bridge::g_dlssg.ctxMaxRenderH    = wantMaxRenderH;
+        dlssg_bridge::g_dlssg.ctxFormat        = dispFmt;
+        dlssg_bridge::g_dlssg.ctxHudlessFfxFmt = hudlessFfxFmt;
+        dlssg_bridge::g_dlssg.ctxFlags         = fgFlags;
+        logMsg("[RDNA-MLFG] DLSSG-BRIDGE: Created pure-compute MLFG context %ux%u (maxRender=%ux%u) fmt=%u hudlessFfx=%u flags=0x%X\n",
+               dispW, dispH, wantMaxRenderW, wantMaxRenderH, (unsigned)dispFmt, hudlessFfxFmt, fgFlags);
     }
 
     const int targetMult = (int)std::clamp(multiCount + 1u, 2u, 6u);
@@ -2922,7 +3088,14 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     float dtMs = 16.67f;
     if (dlssg_bridge::g_dlssg.lastEvalQpc > 0 && dlssg_bridge::g_dlssg.qpcFreq.QuadPart > 0) {
         double d = 1000.0 * double(nowQ.QuadPart - dlssg_bridge::g_dlssg.lastEvalQpc) / double(dlssg_bridge::g_dlssg.qpcFreq.QuadPart);
-        if (d > 1.0 && d < 250.0) dtMs = (float)d;
+        if (d > 1.0 && d < 250.0) {
+            dtMs = (float)d;
+            dlssg_bridge::g_dlssg.emaEvalDtMs = (dlssg_bridge::g_dlssg.emaEvalDtMs <= 0.1)
+                ? d
+                : (dlssg_bridge::g_dlssg.emaEvalDtMs * 0.85 + d * 0.15);
+            const float baseFps = (float)(1000.0 / dlssg_bridge::g_dlssg.emaEvalDtMs);
+            mfg::updateDlssgLiveFps(baseFps, baseFps * (float)targetMult);
+        }
     }
     dlssg_bridge::g_dlssg.lastEvalQpc = nowQ.QuadPart;
 
@@ -2933,17 +3106,18 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
     dlssg_bridge::ngxGetUI(InParameters, "DLSSG.BackbufferSubrectHeight", rectH, dispH);
     if (rectW == 0u || rectH == 0u) { rectX = 0u; rectY = 0u; rectW = dispW; rectH = dispH; }
 
-    // 1. Configure FG (no SwapChain; HUDLess in COPY_DEST state per OptiScaler FlipMeterFG_Dx12)
+    // 1. Configure FG (no SwapChain; NO_SWAPCHAIN_CONTEXT_NOTIFY = 1<<3; HUDLess in COPY_DEST state)
     dlssg_bridge::FfxConfigureFGDesc cfg{};
     cfg.header.type = 0x00020002ULL; // FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION
     cfg.frameGenerationEnabled = true;
     cfg.allowAsyncWorkloads = false;
+    cfg.flags = (1u << 3); // FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY
     if (hudless) cfg.HUDLessColor = dlssg_bridge::makeFfxRes(hudless, (1u << 5), false); // COPY_DEST
     cfg.generationRect = { (int32_t)rectX, (int32_t)rectY, (int32_t)rectW, (int32_t)rectH };
     cfg.frameID = fId;
     ffxConfigure(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&cfg));
 
-    // 2. Dispatch Prepare V2 (depth & motion vectors in COPY_DEST state per OptiScaler FlipMeterFG_Dx12)
+    // 2. Dispatch Prepare V2 (depth & motion vectors in COPY_DEST state; pass camera vectors & unswapped near/far!)
     if (depth && mvecs) {
         dlssg_bridge::FfxDispatchPrepV2Desc prep{};
         prep.header.type = 0x0002000CULL; // FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2
@@ -2954,13 +3128,25 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
         prep.motionVectorScale = { mvScaleX, mvScaleY };
         prep.frameTimeDelta = dtMs;
         prep.reset = (resetFlag != 0u);
-        // FFX expects cameraNear/cameraFar swapped when depth is inverted (FlipMeter un-swapped them for DLSSG)
-        prep.cameraNear = depthInv ? camFar : camNear;
-        prep.cameraFar  = depthInv ? camNear : camFar;
-        prep.cameraFovAngleVertical = (camFov > 0.01f) ? camFov : 1.0472f;
+        // Pass near/far directly as in OptiScaler Nvngx_FFX (with finite camFar > camNear for infinite depth!)
+        prep.cameraNear = camNear;
+        prep.cameraFar  = camFar;
+        prep.cameraFovAngleVertical = camFov;
         prep.viewSpaceToMetersFactor = 1.0f;
         prep.depth         = dlssg_bridge::makeFfxRes(depth, (1u << 5), true);  // COPY_DEST
         prep.motionVectors = dlssg_bridge::makeFfxRes(mvecs, (1u << 5), false); // COPY_DEST
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosX",   prep.cameraPosition[0], 0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosY",   prep.cameraPosition[1], 0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraPosZ",   prep.cameraPosition[2], 0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpX",    prep.cameraUp[0],       0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpY",    prep.cameraUp[1],       0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraUpZ",    prep.cameraUp[2],       0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightX", prep.cameraRight[0],    0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightY", prep.cameraRight[1],    0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraRightZ", prep.cameraRight[2],    0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdX",   prep.cameraForward[0],  0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdY",   prep.cameraForward[1],  0.0f);
+        dlssg_bridge::ngxGetF(InParameters, "DLSSG.CameraFwdZ",   prep.cameraForward[2],  0.0f);
         ffxDispatch(&dlssg_bridge::g_dlssg.ffxCtx, reinterpret_cast<const ffxApiHeader*>(&prep));
     }
 
@@ -3018,6 +3204,18 @@ dlssg_bridge::NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(
                    (unsigned long long)srcD.Width, srcD.Height, (unsigned)srcD.Format,
                    (unsigned long long)outDesc.Width, outDesc.Height, (unsigned)outDesc.Format);
         }
+    }
+
+    // Streamline & DLSSG-via-Nvngx supply DLSSG.OutputReal and expect the real backbuffer copied into it!
+    if (outputReal && outputReal != backbuffer) {
+        const D3D12_RESOURCE_DESC realDesc = outputReal->GetDesc();
+        const D3D12_RESOURCE_STATES realState = (realDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            : D3D12_RESOURCE_STATE_COMMON;
+        dlssg_bridge::safeCopyTexture(
+            InCmdList,
+            outputReal, realState, realState,
+            backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
     dlssg_bridge::g_dlssg.lastFrameId = frameIdUI;

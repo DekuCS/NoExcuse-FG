@@ -393,6 +393,7 @@ struct EngineState {
     std::atomic<int>  atomicSelectedMode{2};
     int               vrrMode = VRR_AUTO;
     std::atomic<int>  cachedMonitorHz{0};
+    std::atomic<int>  targetBaseFps{0};
     std::atomic<double> activeTargetOutFps{0.0};
     uint64_t          lastMonitorPollTick = 0;
     int64_t           vrrNextProxyQpc = 0;
