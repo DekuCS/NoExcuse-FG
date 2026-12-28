@@ -5401,6 +5401,956 @@ static int case_register_ui_resource_hudfix_4x_adapt() {
             !hasRegOn || !hasRegOff || !hasStateCh || !hasClean || !hasHudFix) ? 46 : 0;
 }
 
+// CASE 47: Issue #7 — Strict Anti-Lag 2 Pause/ESC Menu 0x20 (kFlagEndOfFrame) Dropout Fallback State Machine
+struct MockAl2PauseExt {
+    void** vtbl;
+    std::atomic<int> injected0x20{0};
+    std::atomic<int> totalCalls{0};
+    std::atomic<int> nullSleepMs{0};
+};
+static HRESULT STDMETHODCALLTYPE mockAl2PauseUpdateFn(void* pThis, void* pData) {
+    auto* m = reinterpret_cast<MockAl2PauseExt*>(pThis);
+    if (!m) return E_POINTER;
+    m->totalCalls.fetch_add(1, std::memory_order_relaxed);
+    if (!pData) {
+        const int slp = m->nullSleepMs.load(std::memory_order_relaxed);
+        if (slp > 0) Sleep((DWORD)slp);
+        return S_OK;
+    }
+    const uint32_t sz  = *(const uint32_t*)pData;
+    const uint32_t ver = *((const uint32_t*)pData + 1);
+    const uint32_t fl  = *((const uint32_t*)pData + 2);
+    if (sz >= 0xB0u && ver == 2u && (fl & mfg::NoExcuseQC::kFlagEndOfFrame) != 0u) {
+        m->injected0x20.fetch_add(1, std::memory_order_relaxed);
+    }
+    return S_OK;
+}
+static int case_al2_pause_menu_0x20_dropout_fallback() {
+    static void* sVtbl[4] = { nullptr, nullptr, nullptr, reinterpret_cast<void*>(&mockAl2PauseUpdateFn) };
+    MockAl2PauseExt mock{};
+    mock.vtbl = sVtbl;
+
+    mfg::NoExcuseQC qc;
+    qc.init(nullptr, mfg::QC_MODE_AUTO);
+    qc.attachExt(&mock, true);
+
+    bool negOk = true;
+    for (int i = 0; i < 20; ++i)
+        if (qc.evaluateAl2EndOfFrameDropout(2000.0 + i * 28.0, true, 60u, true, 28.0, 0.2, 20.0f, true, 1000.0, 1995.0 + i * 28.0, 26.0))
+            negOk = false;
+    for (int i = 0; i < 20; ++i)
+        if (qc.evaluateAl2EndOfFrameDropout(2000.0 + i * 28.0, true, 0u, true, 28.0, 0.2, 72.0f, true, 1000.0, 1995.0 + i * 28.0, 26.0))
+            negOk = false;
+    for (int i = 0; i < 20; ++i)
+        if (qc.evaluateAl2EndOfFrameDropout(2000.0 + i * 28.0, true, 0u, true, 28.0, 0.2, 20.0f, true, 1000.0, 1995.0 + i * 28.0, 10.0))
+            negOk = false;
+    for (int i = 0; i < 20; ++i)
+        if (qc.evaluateAl2EndOfFrameDropout(2000.0 + i * 28.0, true, 0u, true, 28.0, 4.5, 20.0f, true, 1000.0, 1995.0 + i * 28.0, 26.0))
+            negOk = false;
+    qc.al2PauseFixEnabled.store(false, std::memory_order_release);
+    for (int i = 0; i < 20; ++i)
+        if (qc.evaluateAl2EndOfFrameDropout(2000.0 + i * 28.0, true, 0u, true, 28.0, 0.2, 20.0f, true, 1000.0, 1995.0 + i * 28.0, 26.0))
+            negOk = false;
+    qc.al2PauseFixEnabled.store(true, std::memory_order_release);
+
+    alignas(16) uint8_t gamePkt[0xB0] = {};
+    *(uint32_t*)(gamePkt + 0x00) = 0xB0u;
+    *(uint32_t*)(gamePkt + 0x04) = 2u;
+    *(uint32_t*)(gamePkt + 0x08) = mfg::NoExcuseQC::kFlagEndOfFrame;
+    using PfnUpdate = HRESULT (STDMETHODCALLTYPE*)(void*, void*);
+    auto callHooked = [&](void* pkt) {
+        auto fn = reinterpret_cast<PfnUpdate>(mock.vtbl[3]);
+        return fn(&mock, pkt);
+    };
+    for (int f = 0; f < 5; ++f) {
+        callHooked(gamePkt);
+        callHooked(nullptr);
+        if (qc.maybeInjectAl2EndOfFrameFallback(true, 16.0, 0.2, 90.0f)) {
+            printf("[CASE47 FAIL] False positive injection during normal gameplay (f=%d)\n", f);
+            qc.shutdown();
+            return 47;
+        }
+    }
+    const uint64_t endAfterPlay = qc.renderEndCount.load();
+    const int extCallsAfterPlay = mock.injected0x20.load();
+
+    Sleep(320);
+    mock.nullSleepMs.store(12, std::memory_order_relaxed);
+    int injectedDuringPause = 0;
+    for (int p = 0; p < 18; ++p) {
+        callHooked(nullptr);
+        if (qc.maybeInjectAl2EndOfFrameFallback(true, 14.0, 0.2, 20.0f)) injectedDuringPause++;
+    }
+    mock.nullSleepMs.store(0, std::memory_order_relaxed);
+    const bool activeDuringPause = qc.al2PauseFallbackActive.load();
+    const uint64_t endDuringPause = qc.renderEndCount.load();
+
+    callHooked(gamePkt);
+    callHooked(nullptr);
+    const bool injectedAfterResume = qc.maybeInjectAl2EndOfFrameFallback(true, 16.0, 0.2, 20.0f);
+    const bool activeAfterResume   = qc.al2PauseFallbackActive.load();
+
+    qc.shutdown();
+
+    const bool ok = negOk &&
+                    (endAfterPlay == 5ull) &&
+                    (extCallsAfterPlay == 5) &&
+                    (injectedDuringPause == 4) &&
+                    activeDuringPause &&
+                    (endDuringPause == 5ull) &&
+                    (qc.al2PauseFallbackCount.load() == 4ull) &&
+                    (mock.injected0x20.load() == 10) &&
+                    !injectedAfterResume &&
+                    !activeAfterResume;
+
+    printf("[CASE47 al2_pause_menu_0x20_dropout_fallback] negOk=%d playEnd=%llu pauseInj=%d activePause=%d endDuring=%llu resumeInj=%d activeRes=%d total0x20=%d\n",
+           negOk ? 1 : 0, (unsigned long long)endAfterPlay, injectedDuringPause, activeDuringPause ? 1 : 0,
+           (unsigned long long)endDuringPause, injectedAfterResume ? 1 : 0, activeAfterResume ? 1 : 0,
+           mock.injected0x20.load());
+    return ok ? 0 : 47;
+}
+
+// CASE 48: Adaptive MFG Depth-Aware Capture + Async kDepthLinHlsl Prewarm (FrameGenMode=DFG, FrameGenMultiplier=2, DepthAwareMfg=1)
+static int case_adaptive_depth_aware_prewarm() {
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=DFG\nFrameGenMultiplier=2\n"
+             "DfgAdaptive=1\nDfgAuto=0\nDfgTargetFps=232\nAutoVrrCap=2\n"
+             "DepthAwareMfg=1\nAntiGhostMfg=0\nFgGuardMfg=0\nHudFix=0\nEnablePacingStats=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x8u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex   = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex  = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hudTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    std::vector<float> depthCpu(W * H);
+    std::vector<uint16_t> mvCpu(W * H * 2);
+    std::vector<uint8_t> rgba(W * H * 4);
+    const uint16_t hGroundMvX = f32ToF16(32.0f);
+    const uint16_t hZero      = f32ToF16(0.0f);
+
+    bool presentFailed = false;
+    g_fgCbCount.store(0);
+    for (int f = 1; f <= 45; ++f) {
+        Sleep(16);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool isFg = (x >= 760u && x < 900u && y >= 340u && y < 700u);
+                const size_t i = (size_t)y * W + x;
+                depthCpu[i] = isFg ? 0.88f : 0.05f;
+                mvCpu[i * 2 + 0] = isFg ? hZero : hGroundMvX;
+                mvCpu[i * 2 + 1] = hZero;
+                uint8_t c = isFg ? 26u : (uint8_t)(188u + (((x + (uint32_t)f * 32u) >> 3u) & 15u));
+                rgba[i * 4 + 0] = c; rgba[i * 4 + 1] = c; rgba[i * 4 + 2] = c; rgba[i * 4 + 3] = 255u;
+            }
+        }
+        env.uploadBytes(dTex,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+        env.uploadBytes(mvTex, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
+        env.uploadRgba8(hudTex, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgba);
+
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) {
+            env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, rgba);
+            curBB->Release();
+        }
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0f;
+        prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        g_api.dispatch(&g_fgCtx, &prep.header);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+    }
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    hudTex->Release(); dTex->Release(); mvTex->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool depthAct = (log.find("DEPTH-AWARE: ACTIVE") != std::string::npos);
+    const bool boundZ   = (log.find("DEPTH-AWARE: Bound t8/t9 logZ") != std::string::npos);
+    const bool adaptZ   = (log.find("pass190_clean_zadapt") != std::string::npos) ||
+                          (log.find("pass190_zadapt") != std::string::npos);
+    printf("[CASE48 adaptive_depth_aware_prewarm] depthAct=%d boundZ=%d adaptZ=%d cb=%d devRem=0x%08lX\n",
+           depthAct ? 1 : 0, boundZ ? 1 : 0, adaptZ ? 1 : 0, g_fgCbCount.load(), (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !depthAct || !boundZ || !adaptZ || g_fgCbCount.load() < 10) ? 48 : 0;
+}
+
+// CASE 49: Ultra-light Wave-Gated Z-Cliff 1st-person weapon / 3rd-person character halo rescue (DepthAware=1, FgGuard=0, 4x, pass190_clean_zm4)
+static int case_depth_aware_weapon_halo_4x() {
+    writeIni("[Settings]\nConfigVersion=160\nFrameGenMode=4\nFrameGenMultiplier=4\nAutoVrrCap=2\n"
+             "DepthAwareMfg=1\nFgGuardMfg=0\nAntiGhostMfg=0\nHudFix=0\nDisableHudless=0\nEnablePacingStats=0\n");
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.BufferCount = 3; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.SampleDesc.Count = 1; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x8u;
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex   = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex  = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hudTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* capTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+
+    g_capturedOut0 = capTex;
+    g_captureNextResetOut0 = false;
+    g_captureNextNonResetOut0 = false;
+    g_fgCbCount.store(0);
+
+    std::vector<float> depthCpu(W * H);
+    std::vector<uint16_t> mvCpu(W * H * 2);
+    std::vector<uint8_t> rgba(W * H * 4);
+    const uint16_t hGroundMvX = f32ToF16(28.0f);
+    const uint16_t hZero      = f32ToF16(0.0f);
+
+    bool presentFailed = false;
+    bool didCap = false;
+    for (int f = 1; f <= 30; ++f) {
+        Sleep(16);
+        if (f == 24) g_captureNextNonResetOut0 = true;
+        const uint32_t swayX = (f & 1) ? 6u : 0u;
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool isWeapon = (x >= (820u + swayX) && x < (960u + swayX) && y >= 300u && y < 700u);
+                const size_t i = (size_t)y * W + x;
+                depthCpu[i] = isWeapon ? 0.90f : 0.04f;
+                mvCpu[i * 2 + 0] = isWeapon ? hZero : hGroundMvX;
+                mvCpu[i * 2 + 1] = hZero;
+                const uint32_t gx = (x + (uint32_t)f * 28u);
+                const uint8_t road = ((gx % 64u) < 8u) ? 236u : (uint8_t)(196u + ((gx >> 2u) & 15u));
+                const uint8_t c = isWeapon ? 22u : road;
+                rgba[i * 4 + 0] = c; rgba[i * 4 + 1] = c; rgba[i * 4 + 2] = c; rgba[i * 4 + 3] = 255u;
+            }
+        }
+        env.uploadBytes(dTex,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+        env.uploadBytes(mvTex, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
+        env.uploadRgba8(hudTex, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgba);
+
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) {
+            env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, rgba);
+            curBB->Release();
+        }
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = 0.2f; prep.cameraFar = 1000.0f;
+        prep.cameraFovAngleVertical = 1.0f;
+        prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        g_api.dispatch(&g_fgCtx, &prep.header);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        if (f >= 24 && !g_captureNextNonResetOut0) didCap = true;
+    }
+
+    double avgWeaponEdge = 0.0, avgWeaponIn = 255.0, avgRoad = 0.0;
+    if (didCap) {
+        auto rb = env.readbackTex(capTex, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        if (rb.size() >= (size_t)W * H * 4) {
+            auto avgRect = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) -> double {
+                double sum = 0.0; uint32_t cnt = 0;
+                for (uint32_t y = y0; y < y1; ++y)
+                    for (uint32_t x = x0; x < x1; ++x) { sum += rb[((size_t)y * W + x) * 4]; cnt++; }
+                return sum / std::max(1u, cnt);
+            };
+            avgWeaponEdge = avgRect(790, 814, 340, 660);
+            avgWeaponIn   = avgRect(830, 940, 340, 660);
+            avgRoad       = avgRect(140, 340, 340, 660);
+        }
+    }
+    g_capturedOut0 = nullptr;
+
+    HRESULT devRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    capTex->Release(); hudTex->Release(); dTex->Release(); mvTex->Release(); env.cleanup();
+
+    std::string log = readLogFile();
+    const bool depthBound = (log.find("DEPTH-AWARE: Bound t8/t9 logZ") != std::string::npos);
+    const bool zm4Used    = (log.find("pass190_clean_zm4") != std::string::npos);
+    printf("[CASE49 depth_aware_weapon_halo_4x] cap=%d depthBound=%d zm4=%d wEdge=%.1f wIn=%.1f road=%.1f devRem=0x%08lX\n",
+           didCap ? 1 : 0, depthBound ? 1 : 0, zm4Used ? 1 : 0, avgWeaponEdge, avgWeaponIn, avgRoad, (unsigned long)devRem);
+    return (presentFailed || FAILED(devRem) || !didCap || !depthBound || !zm4Used ||
+            avgWeaponEdge < 160.0 || avgWeaponIn > 70.0 || avgRoad < 170.0) ? 49 : 0;
+}
+
+// CASE 50: Crimson Desert 3rd-person character halo regression (HUDLess=YES, 5x, Depth=OFF and Depth=ON):
+// Camera-locked 3rd-person character head (z=3.0m, V=0, bright beige RGB 220,195,150) over running green grass
+// (z=4.0m, log2(4/3)=0.415, V_bg=(0, +18 px), RGB 65,155,55). Verifies the 8..24 px band directly above the head
+// does NOT bleed semi-transparent character color into the grass at t=0.20 (out0) when Depth=OFF or Depth=ON!
+static int runThirdPersonCharHalo5xPass(int depthAware, double& outBandR, double& outBandG, double& outHeadR, HRESULT& outDevRem) {
+    char iniBuf[256];
+    snprintf(iniBuf, sizeof(iniBuf),
+             "[Settings]\nConfigVersion=160\nFrameGenMode=5\nFrameGenMultiplier=5\nAutoVrrCap=2\n"
+             "DepthAwareMfg=%d\nFgGuardMfg=0\nAntiGhostMfg=0\nHudFix=0\nDisableHudless=0\nEnablePacingStats=0\n",
+             depthAware);
+    writeIni(iniBuf);
+    const uint32_t W = 1280, H = 720;
+    GpuEnv env; if (!env.init(W, H) || !g_api.load()) return 99;
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {};
+    scd.Width = W; scd.Height = H; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.BufferCount = 3; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.SampleDesc.Count = 1; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    ffxContext scCtx = nullptr; IDXGISwapChain4* ffxSC = nullptr;
+    FfxCreateSCForHwnd scC = {};
+    scC.header.type = 0x00030006ULL;
+    scC.swapchain = &ffxSC; scC.hwnd = env.hwnd; scC.desc = &scd;
+    scC.dxgiFactory = env.fac; scC.gameQueue = env.cq;
+    if (g_api.create(&scCtx, &scC.header, nullptr) != 0 || !ffxSC) { env.cleanup(); return 98; }
+    ffxSC->SetMaximumFrameLatency(1);
+    { ID3D12Resource* bb0 = nullptr; if (SUCCEEDED(ffxSC->GetBuffer(0, IID_PPV_ARGS(&bb0))) && bb0) bb0->Release(); }
+
+    ffxCreateBackendDX12Desc be = {}; be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12; be.device = env.dev;
+    FfxCreateFG fgD = {};
+    fgD.header.type = 0x00020001ULL; fgD.header.pNext = &be.header;
+    fgD.flags = 0x18u; // inverted (0x8) + infinite (0x10), matching Crimson Desert!
+    fgD.displaySize = {W, H}; fgD.maxRenderSize = {W, H};
+    fgD.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    if (g_api.create(&g_fgCtx, &fgD.header, nullptr) != 0 || !g_fgCtx) {
+        ffxSC->Release(); g_api.destroy(&scCtx, nullptr); env.cleanup(); return 97;
+    }
+
+    ID3D12Resource* dTex   = env.mkTex(W, H, DXGI_FORMAT_R32_FLOAT);
+    ID3D12Resource* mvTex  = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* hudTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* capTex = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+
+    g_capturedOut0 = capTex;
+    g_captureNextResetOut0 = false;
+    g_captureNextNonResetOut0 = false;
+    g_fgCbCount.store(0);
+
+    std::vector<float> depthCpu(W * H);
+    std::vector<uint16_t> mvCpu(W * H * 2);
+    std::vector<uint8_t> rgba(W * H * 4);
+    const float zNear = 0.2f;
+    const float dChar  = zNear / 3.0f; // inverted infinite Z: z = 3.0m
+    const float dGrass = zNear / 4.0f; // inverted infinite Z: z = 4.0m (log2(4/3) = 0.415)
+    const uint16_t hGrassMvY = f32ToF16(-18.0f); // grass moves downward (+18 px/frame -> prev = cur - 18)
+    const uint16_t hZero     = f32ToF16(0.0f);
+
+    bool presentFailed = false;
+    bool didCap = false;
+    for (int f = 1; f <= 28; ++f) {
+        Sleep(16);
+        if (f == 22) g_captureNextNonResetOut0 = true;
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const bool isHead = (x >= 608u && x < 672u && y >= 340u && y < 440u);
+                const size_t i = (size_t)y * W + x;
+                depthCpu[i] = isHead ? dChar : dGrass;
+                mvCpu[i * 2 + 0] = hZero;
+                mvCpu[i * 2 + 1] = isHead ? hZero : hGrassMvY;
+                if (isHead) {
+                    rgba[i * 4 + 0] = 224u; rgba[i * 4 + 1] = 198u; rgba[i * 4 + 2] = 152u; rgba[i * 4 + 3] = 255u;
+                } else {
+                    const uint32_t gy = (uint32_t)((int)y - f * 18) & 31u;
+                    const uint32_t gx = x & 31u;
+                    const uint8_t pat = ((gx ^ gy) & 8u) ? 14u : 0u;
+                    rgba[i * 4 + 0] = (uint8_t)(58u + pat);
+                    rgba[i * 4 + 1] = (uint8_t)(148u + pat);
+                    rgba[i * 4 + 2] = (uint8_t)(48u + pat);
+                    rgba[i * 4 + 3] = 255u;
+                }
+            }
+        }
+        env.uploadBytes(dTex,  W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthCpu.data());
+        env.uploadBytes(mvTex, W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, mvCpu.data());
+        env.uploadRgba8(hudTex, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, rgba);
+
+        ID3D12Resource* curBB = nullptr;
+        ffxSC->GetBuffer(ffxSC->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&curBB));
+        if (curBB) {
+            env.uploadRgba8(curBB, W, H, D3D12_RESOURCE_STATE_PRESENT, rgba);
+            curBB->Release();
+        }
+
+        FfxConfigureFG cfg = {};
+        cfg.header.type = 0x00020002ULL;
+        cfg.swapChain = ffxSC;
+        cfg.frameGenerationCallback = (void*)commonFgCb;
+        cfg.frameGenerationEnabled = true;
+        cfg.allowAsyncWorkloads = false;
+        cfg.HUDLessColor = mkRes(hudTex, W, H, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        cfg.generationRect = {0, 0, (int)W, (int)H};
+        cfg.frameID = (uint64_t)f;
+        g_api.config(&g_fgCtx, &cfg.header);
+
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        FfxDispatchPrepV2 prep = {};
+        prep.header.type = 0x0002000CULL;
+        prep.frameID = (uint64_t)f;
+        prep.commandList = env.cl;
+        prep.renderSize = {W, H};
+        prep.motionVectorScale = {1.0f, 1.0f};
+        prep.frameTimeDelta = 16.0f;
+        prep.reset = (f == 1);
+        prep.cameraNear = zNear; prep.cameraFar = 0.0f;
+        prep.cameraFovAngleVertical = 1.0f;
+        prep.viewSpaceToMetersFactor = 1.0f;
+        prep.depth = mkRes(dTex, W, H, FFX_API_SURFACE_FORMAT_R32_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        prep.motionVectors = mkRes(mvTex, W, H, FFX_API_SURFACE_FORMAT_R16G16_FLOAT, 0, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        g_api.dispatch(&g_fgCtx, &prep.header);
+        env.cl->Close();
+        ID3D12CommandList* l[] = { env.cl };
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+
+        if (FAILED(ffxSC->Present(0, DXGI_PRESENT_ALLOW_TEARING))) { presentFailed = true; break; }
+        if (f >= 22 && !g_captureNextNonResetOut0) didCap = true;
+    }
+
+    outBandR = 255.0; outBandG = 0.0; outHeadR = 0.0;
+    if (didCap) {
+        auto rb = env.readbackTex(capTex, D3D12_RESOURCE_STATE_COPY_SOURCE, 4);
+        if (rb.size() >= (size_t)W * H * 4) {
+            auto avgCh = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, int ch) -> double {
+                double sum = 0.0; uint32_t cnt = 0;
+                for (uint32_t y = y0; y < y1; ++y)
+                    for (uint32_t x = x0; x < x1; ++x) { sum += rb[((size_t)y * W + x) * 4 + (size_t)ch]; cnt++; }
+                return sum / std::max(1u, cnt);
+            };
+            // Band 6..18 px directly above the head (y=322..334, x=614..666) where t=0.20 s1=1.6*9=+14.4px hits head!
+            outBandR = avgCh(614, 666, 322, 334, 0);
+            outBandG = avgCh(614, 666, 322, 334, 1);
+            outHeadR = avgCh(616, 664, 355, 425, 0);
+        }
+    }
+    g_capturedOut0 = nullptr;
+    outDevRem = env.dev->GetDeviceRemovedReason();
+    g_api.destroy(&g_fgCtx, nullptr); ffxSC->Release(); g_api.destroy(&scCtx, nullptr);
+    capTex->Release(); hudTex->Release(); dTex->Release(); mvTex->Release(); env.cleanup();
+    return (presentFailed || !didCap) ? 1 : 0;
+}
+
+// Direct GPU compute audit of compiled pass190_clean_zadapt / pass190_clean_adapt at 6x (t = 1/6..5/6):
+//   1. Depth transition-strip silhouette (z0=5.0, z1=0.06, w=(0.20, 0.80)): crisp BG at t=1/6 & FG at t=5/6
+//      with Depth=ON, plus no minority-channel amplification at t=1/6 and 100% t=0.50 parity with Depth=OFF.
+//   2. w4-dominated moving disocclusion (w4=0.95, v=45 px, depth cliff): replaces/snaps stationary crossfade
+//      at t=2/6 and t=4/6 instead of leaving a 5-frame muddy cloud.
+//   3. Pure panning background with ~20% perspective velocity gradient (v=135..185 px, dz=0.18): ZERO
+//      false-positive occ/zOcc/pull muddiness at t=1/6.
+//   4. Cyberpunk RT reflection/shadow safety (vSplat=0, vFlow=25): flow->splat rescue never touches static
+//      geometry with moving optical flow reflections/shadows.
+struct CrimsonDesert6xAuditResult {
+    bool okStripZ = false;
+    bool okAsymNoZ = false;
+    bool okW4Disocc = false;
+    bool okPanBg = false;
+    bool okCpRt = false;
+    HRESULT devRem = S_OK;
+    int s1G = 0, s1R = 0, s5R = 0, s5G = 0;
+    int asymR1 = 0, asymG1 = 0, asymR3 = 0, asymR5 = 0;
+    int w4Diff2 = 0, w4Diff4 = 0;
+    int panR = 0, panG = 0, panB = 0;
+    int rtG1 = 0, rtB1 = 0, rtG5 = 0, rtB5 = 0;
+};
+
+static int runCrimsonDesert6xShaderAudit(CrimsonDesert6xAuditResult& outRes) {
+    const uint32_t W = 512, H = 256;
+    const uint32_t TX = 256, TY = 128;
+    GpuEnv env;
+    if (!env.init(W, H)) return 99;
+
+    D3D12_DESCRIPTOR_RANGE uavRange = {};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 9; // u0..u8
+    uavRange.BaseShaderRegister = 0;
+    D3D12_DESCRIPTOR_RANGE srvRange = {};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 9; // t1..t9
+    srvRange.BaseShaderRegister = 1;
+    D3D12_ROOT_PARAMETER params[5] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1, &uavRange};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable = {1, &srvRange};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[2].Descriptor = {0, 0};
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[3].Descriptor = {1, 0};
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[4].Constants = {2, 0, 8};
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_STATIC_SAMPLER_DESC samp = {};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    samp.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {5, params, 1, &samp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
+    if (FAILED(zero_touch::dynD3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) || !sig) {
+        if (err) err->Release();
+        env.cleanup(); return 98;
+    }
+    if (err) err->Release();
+    ID3D12RootSignature* rs = nullptr;
+    HRESULT hr = env.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rs));
+    sig->Release();
+    if (FAILED(hr) || !rs) { env.cleanup(); return 97; }
+
+    ID3D12DescriptorHeap* heap = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 20;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(env.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap))) || !heap) {
+        rs->Release(); env.cleanup(); return 96;
+    }
+    const UINT inc = env.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    const uint64_t kScratchBytes = 2ull * 1024ull * 1024ull;
+    ID3D12Resource* scratchBuf   = env.mkBuf(kScratchBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* ghostMaskBuf = env.mkBuf(1024 * 64 * 8, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* rgb0   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* rgb1   = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* hudUi  = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM);
+    ID3D12Resource* flow0  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* flow1  = env.mkTex(W / 8, H / 8, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* splat0 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* splat1 = env.mkTex(W, H, DXGI_FORMAT_R32G32_UINT);
+    ID3D12Resource* dep0   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* dep1   = env.mkTex(W, H, DXGI_FORMAT_R16G16_FLOAT);
+    ID3D12Resource* outs[6] = {};
+    for (int i = 0; i < 6; ++i) outs[i] = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12Resource* hudRaw = env.mkTex(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    struct Cb0 {
+        uint32_t renderSize[2], displaySize[2];
+        int32_t  reset; uint32_t tf; int32_t hudlessAttached; int32_t flags;
+        float    minMaxLum[2], rectMin[2], rectMax[2];
+        uint32_t pad1[2];
+        float    dbgCol[3]; uint32_t pad2;
+    };
+    ID3D12Resource* cb0Buf = env.mkBuf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        Cb0 cb{};
+        cb.renderSize[0] = W; cb.renderSize[1] = H;
+        cb.displaySize[0] = W; cb.displaySize[1] = H;
+        cb.reset = 0; cb.tf = 0; cb.hudlessAttached = 0; cb.flags = 0;
+        cb.rectMin[0] = 0.0f; cb.rectMin[1] = 0.0f;
+        cb.rectMax[0] = 1.0f; cb.rectMax[1] = 1.0f;
+        void* p = nullptr; cb0Buf->Map(0, nullptr, &p); memcpy(p, &cb, sizeof(cb)); cb0Buf->Unmap(0, nullptr);
+    }
+    ID3D12Resource* cb1Buf = env.mkBuf(2048, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    {
+        uint32_t ts[92 * 4] = {};
+        ts[70 * 4 + 0] = W / 8; ts[70 * 4 + 1] = H / 8;
+        ts[90 * 4 + 0] = W / 4; ts[90 * 4 + 1] = H / 4;
+        void* p = nullptr; cb1Buf->Map(0, nullptr, &p); memcpy(p, ts, sizeof(ts)); cb1Buf->Unmap(0, nullptr);
+    }
+
+    const SIZE_T cBase = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    const UINT64 gBase = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC bu = {};
+        bu.Format = DXGI_FORMAT_R32_TYPELESS; bu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        bu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        bu.Buffer.NumElements = (UINT)(kScratchBytes / 4);
+        env.dev->CreateUnorderedAccessView(scratchBuf, nullptr, &bu, {cBase + 0u * inc});
+        bu.Buffer.NumElements = (1024 * 64 * 8) / 4;
+        env.dev->CreateUnorderedAccessView(ghostMaskBuf, nullptr, &bu, {cBase + 7u * inc});
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC tu = {};
+        tu.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tu.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        for (int i = 0; i < 5; ++i) env.dev->CreateUnorderedAccessView(outs[i], nullptr, &tu, {cBase + (SIZE_T)(1 + i) * inc});
+        env.dev->CreateUnorderedAccessView(hudRaw,  nullptr, &tu, {cBase + 6u * inc});
+        env.dev->CreateUnorderedAccessView(outs[5], nullptr, &tu, {cBase + 8u * inc});
+
+        auto mkSrv = [&](ID3D12Resource* res, DXGI_FORMAT fmt, uint32_t slot) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.Format = fmt; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            env.dev->CreateShaderResourceView(res, &sv, {cBase + (SIZE_T)slot * inc});
+        };
+        mkSrv(rgb0,   DXGI_FORMAT_R8G8B8A8_UNORM, 9);
+        mkSrv(rgb1,   DXGI_FORMAT_R8G8B8A8_UNORM, 10);
+        mkSrv(flow0,  DXGI_FORMAT_R16G16_FLOAT,   11);
+        mkSrv(flow1,  DXGI_FORMAT_R16G16_FLOAT,   12);
+        mkSrv(splat0, DXGI_FORMAT_R32G32_UINT,    13);
+        mkSrv(splat1, DXGI_FORMAT_R32G32_UINT,    14);
+        mkSrv(hudUi,  DXGI_FORMAT_R8G8B8A8_UNORM, 15);
+        mkSrv(dep0,   DXGI_FORMAT_R16G16_FLOAT,   16);
+        mkSrv(dep1,   DXGI_FORMAT_R16G16_FLOAT,   17);
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pdZ = {};
+    pdZ.pRootSignature = rs;
+    pdZ.CS = {k_mfg_pass190_clean_zadapt, sizeof(k_mfg_pass190_clean_zadapt)};
+    ID3D12PipelineState* psoZ = nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pdNoZ = {};
+    pdNoZ.pRootSignature = rs;
+    pdNoZ.CS = {k_mfg_pass190_clean_adapt, sizeof(k_mfg_pass190_clean_adapt)};
+    ID3D12PipelineState* psoNoZ = nullptr;
+    if (FAILED(env.dev->CreateComputePipelineState(&pdZ, IID_PPV_ARGS(&psoZ))) || !psoZ ||
+        FAILED(env.dev->CreateComputePipelineState(&pdNoZ, IID_PPV_ARGS(&psoNoZ))) || !psoNoZ) {
+        if (psoZ) psoZ->Release();
+        if (psoNoZ) psoNoZ->Release();
+        cb0Buf->Release(); cb1Buf->Release();
+        scratchBuf->Release(); ghostMaskBuf->Release();
+        rgb0->Release(); rgb1->Release(); hudUi->Release();
+        flow0->Release(); flow1->Release(); splat0->Release(); splat1->Release();
+        dep0->Release(); dep1->Release(); hudRaw->Release();
+        for (int i = 0; i < 6; ++i) outs[i]->Release();
+        heap->Release(); rs->Release(); env.cleanup();
+        return 95;
+    }
+
+    std::vector<uint8_t>  scratchCpu((size_t)kScratchBytes, 0u);
+    std::vector<uint8_t>  img0((size_t)W * H * 4u, 0u);
+    std::vector<uint8_t>  img1((size_t)W * H * 4u, 0u);
+    std::vector<uint16_t> fl0((size_t)(W / 8) * (H / 8) * 2u, 0u);
+    std::vector<uint16_t> fl1((size_t)(W / 8) * (H / 8) * 2u, 0u);
+    std::vector<uint32_t> sp0((size_t)W * H * 2u, 0u);
+    std::vector<uint32_t> sp1((size_t)W * H * 2u, 0u);
+    std::vector<uint16_t> dp0((size_t)W * H * 2u, 0u);
+    std::vector<uint16_t> dp1((size_t)W * H * 2u, 0u);
+
+    auto clampf = [](float v, float lo, float hi) -> float { return v < lo ? lo : (v > hi ? hi : v); };
+    auto packHalf2 = [](float x, float y) -> uint32_t {
+        return (uint32_t)f32ToF16(x) | ((uint32_t)f32ToF16(y) << 16u);
+    };
+    auto uploadBuf = [&](ID3D12Resource* dst, const void* src, uint64_t bytes) {
+        ID3D12Resource* up = env.mkBuf(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* p = nullptr; up->Map(0, nullptr, &p); memcpy(p, src, (size_t)bytes); up->Unmap(0, nullptr);
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        D3D12_RESOURCE_BARRIER b0{}; b0.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b0.Transition = {dst, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+        env.cl->ResourceBarrier(1, &b0);
+        env.cl->CopyBufferRegion(dst, 0, up, 0, bytes);
+        D3D12_RESOURCE_BARRIER b1{}; b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b1.Transition = {dst, 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        env.cl->ResourceBarrier(1, &b1);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl}; env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+        up->Release();
+    };
+    auto fillWeights = [&](float w0, float w1, float w2, float w3, float w4) {
+        const uint32_t kMaskRowStride = 11544u;
+        const uint32_t mw = W / 4u, mh = H / 4u;
+        const uint32_t k0 = packHalf2(w0, w1);
+        const uint32_t k1 = packHalf2(w2, w3);
+        const uint32_t k2 = (uint32_t)f32ToF16(w4);
+        for (uint32_t my = 0; my <= mh; ++my) {
+            const size_t rowOff = (size_t)(my + 1u) * kMaskRowStride;
+            for (uint32_t mx = 0; mx <= mw; ++mx) {
+                uint32_t* dst = reinterpret_cast<uint32_t*>(scratchCpu.data() + rowOff + (size_t)(mx + 1u) * 12u);
+                dst[0] = k0; dst[1] = k1; dst[2] = k2;
+            }
+        }
+        uploadBuf(scratchBuf, scratchCpu.data(), kScratchBytes);
+    };
+    auto uploadScene = [&]() {
+        env.uploadRgba8(rgb0, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img0);
+        env.uploadRgba8(rgb1, W, H, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, img1);
+        env.uploadBytes(flow0,  W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl0.data());
+        env.uploadBytes(flow1,  W / 8, H / 8, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, fl1.data());
+        env.uploadBytes(splat0, W, H, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sp0.data());
+        env.uploadBytes(splat1, W, H, 8, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, sp1.data());
+        env.uploadBytes(dep0,   W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, dp0.data());
+        env.uploadBytes(dep1,   W, H, 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, dp1.data());
+    };
+    const float t6[5] = {1.0f / 6.0f, 2.0f / 6.0f, 3.0f / 6.0f, 4.0f / 6.0f, 5.0f / 6.0f};
+    auto dispatch6x = [&](ID3D12PipelineState* pso, uint32_t flags) {
+        uint32_t c8[8] = {flags, 5u, 0, 0, 0, 0, 0, 0};
+        for (int k = 0; k < 5; ++k) memcpy(&c8[2 + k], &t6[k], sizeof(float));
+        env.ca->Reset(); env.cl->Reset(env.ca, nullptr);
+        ID3D12DescriptorHeap* hs[1] = {heap};
+        env.cl->SetDescriptorHeaps(1, hs);
+        env.cl->SetComputeRootSignature(rs);
+        env.cl->SetPipelineState(pso);
+        env.cl->SetComputeRootDescriptorTable(0, {gBase});
+        env.cl->SetComputeRootDescriptorTable(1, {gBase + 9ULL * inc});
+        env.cl->SetComputeRootConstantBufferView(2, cb0Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRootConstantBufferView(3, cb1Buf->GetGPUVirtualAddress());
+        env.cl->SetComputeRoot32BitConstants(4, 8, c8, 0);
+        env.cl->Dispatch(W / 8, H / 8, 1);
+        env.cl->Close();
+        ID3D12CommandList* l[] = {env.cl};
+        env.cq->ExecuteCommandLists(1, l);
+        env.waitQueue(env.cq);
+    };
+    auto readPx = [&](int outIdx, int& r, int& g, int& b) {
+        auto rb = env.readbackTex(outs[outIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4);
+        const size_t p = ((size_t)TY * W + TX) * 4u;
+        r = rb[p + 0]; g = rb[p + 1]; b = rb[p + 2];
+    };
+
+    // Sub-test 1a: Depth transition-strip silhouette (z0=5.0, z1=0.06, asymmetric w=(0.20, 0.80)) with Depth=ON
+    {
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            img0[i * 4 + 0] = 40;  img0[i * 4 + 1] = 200; img0[i * 4 + 2] = 40; img0[i * 4 + 3] = 255;
+            img1[i * 4 + 0] = 230; img1[i * 4 + 1] = 60;  img1[i * 4 + 2] = 40; img1[i * 4 + 3] = 255;
+            sp0[i * 2 + 0] = packHalf2(+12.0f / (float)W, 0.0f); sp0[i * 2 + 1] = 1u;
+            sp1[i * 2 + 0] = packHalf2(-12.0f / (float)W, 0.0f); sp1[i * 2 + 1] = 1u;
+            dp0[i * 2 + 0] = f32ToF16(5.0f);  dp0[i * 2 + 1] = f32ToF16(5.0f);
+            dp1[i * 2 + 0] = f32ToF16(0.06f); dp1[i * 2 + 1] = f32ToF16(0.06f);
+        }
+        for (size_t i = 0; i < (size_t)(W / 8) * (H / 8); ++i) {
+            fl0[i * 2 + 0] = f32ToF16(-12.0f / (float)W); fl0[i * 2 + 1] = f32ToF16(0.0f);
+            fl1[i * 2 + 0] = f32ToF16(+12.0f / (float)W); fl1[i * 2 + 1] = f32ToF16(0.0f);
+        }
+        // When v0Valid=v1Valid=1, pass190 maps ws0Base=w03.y (img0) and ws1Base=w03.x (img1),
+        // so (0.80, 0.20) yields ws0Base=0.20 (green BG) and ws1Base=0.80 (red FG).
+        fillWeights(0.80f, 0.20f, 0.0f, 0.0f, 0.0f);
+        uploadScene();
+        dispatch6x(psoZ, 4u);
+        int b1 = 0, b5 = 0;
+        readPx(0, outRes.s1R, outRes.s1G, b1);
+        readPx(4, outRes.s5R, outRes.s5G, b5);
+        outRes.okStripZ = (outRes.s1G >= 170 && outRes.s1R <= 75 && outRes.s5R >= 200 && outRes.s5G <= 85);
+    }
+
+    // Sub-test 1b: Asymmetric edge guard on wsSym (w=(0.20, 0.80), Depth=OFF, V=0) — no minority amplification at t=1/6 & exact t=0.50 parity
+    {
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            sp0[i * 2 + 0] = packHalf2(0.0f, 0.0f); sp0[i * 2 + 1] = 1u;
+            sp1[i * 2 + 0] = packHalf2(0.0f, 0.0f); sp1[i * 2 + 1] = 1u;
+        }
+        for (size_t i = 0; i < (size_t)(W / 8) * (H / 8); ++i) {
+            fl0[i * 2 + 0] = f32ToF16(0.0f); fl0[i * 2 + 1] = f32ToF16(0.0f);
+            fl1[i * 2 + 0] = f32ToF16(0.0f); fl1[i * 2 + 1] = f32ToF16(0.0f);
+        }
+        uploadScene();
+        dispatch6x(psoNoZ, 0u);
+        int g3 = 0, b3 = 0, g5 = 0, b5 = 0, b1 = 0;
+        readPx(0, outRes.asymR1, outRes.asymG1, b1);
+        readPx(2, outRes.asymR3, g3, b3);
+        readPx(4, outRes.asymR5, g5, b5);
+        outRes.okAsymNoZ = (outRes.asymR1 >= 180 && outRes.asymG1 <= 98 &&
+                            outRes.asymR3 >= 188 && outRes.asymR3 <= 196 &&
+                            outRes.asymR5 >= 190);
+    }
+
+    // Sub-test 2: w4-dominated moving disocclusion (w4=0.95, v=45 px, depth cliff) — replaces/snaps stationary crossfade
+    {
+        for (size_t i = 0; i < (size_t)W * H; ++i) {
+            sp0[i * 2 + 0] = packHalf2(+22.5f / (float)W, 0.0f); sp0[i * 2 + 1] = 1u;
+            sp1[i * 2 + 0] = packHalf2(-22.5f / (float)W, 0.0f); sp1[i * 2 + 1] = 1u;
+            dp0[i * 2 + 0] = f32ToF16(5.0f); dp0[i * 2 + 1] = f32ToF16(5.0f);
+            dp1[i * 2 + 0] = f32ToF16(0.5f); dp1[i * 2 + 1] = f32ToF16(0.5f);
+        }
+        for (size_t i = 0; i < (size_t)(W / 8) * (H / 8); ++i) {
+            fl0[i * 2 + 0] = f32ToF16(-22.5f / (float)W); fl0[i * 2 + 1] = f32ToF16(0.0f);
+            fl1[i * 2 + 0] = f32ToF16(+22.5f / (float)W); fl1[i * 2 + 1] = f32ToF16(0.0f);
+        }
+        fillWeights(0.025f, 0.025f, 0.0f, 0.0f, 0.95f);
+        uploadScene();
+        dispatch6x(psoZ, 4u);
+        int r2 = 0, g2 = 0, b2 = 0, r4 = 0, g4 = 0, b4 = 0;
+        readPx(1, r2, g2, b2);
+        readPx(3, r4, g4, b4);
+        outRes.w4Diff2 = abs(r2 - g2);
+        outRes.w4Diff4 = abs(r4 - g4);
+        outRes.okW4Disocc = (outRes.w4Diff2 >= 110 && outRes.w4Diff4 >= 110);
+    }
+
+    // Sub-test 3: Pure panning background with ~20% perspective velocity gradient (v=135..185 px, dz=0.18)
+    // At TX=256 (V=155 px) and t=1/6: uvS0=230.67, uvS1=385.67 (V=185 px, mFar=30 px = 19.4% * vPx, dz=0.18).
+    // False pull toward t=0.50 (x=334) lands on dark (20,20,20), whereas clean pass190 outputs pure bright white (235).
+    {
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = (size_t)y * W + x;
+                const float vx = clampf(155.0f + 30.0f * ((float)x - 256.0f) / 129.0f, 135.0f, 185.0f);
+                const float z  = 4.0f + 0.18f * clampf(((float)x - 256.0f) / 129.0f, -1.0f, 1.0f);
+                const uint8_t c0 = (x >= 223u && x <= 239u) ? 235u : 20u;
+                const uint8_t c1 = (x >= 378u && x <= 394u) ? 235u : 20u;
+                img0[i * 4 + 0] = c0; img0[i * 4 + 1] = c0; img0[i * 4 + 2] = c0; img0[i * 4 + 3] = 255u;
+                img1[i * 4 + 0] = c1; img1[i * 4 + 1] = c1; img1[i * 4 + 2] = c1; img1[i * 4 + 3] = 255u;
+                sp0[i * 2 + 0] = packHalf2(+0.5f * vx / (float)W, 0.0f); sp0[i * 2 + 1] = 1u;
+                sp1[i * 2 + 0] = packHalf2(-0.5f * vx / (float)W, 0.0f); sp1[i * 2 + 1] = 1u;
+                dp0[i * 2 + 0] = f32ToF16(z); dp0[i * 2 + 1] = f32ToF16(z - 0.01f);
+                dp1[i * 2 + 0] = f32ToF16(z); dp1[i * 2 + 1] = f32ToF16(z - 0.01f);
+            }
+        }
+        for (uint32_t fy = 0; fy < H / 8; ++fy) {
+            for (uint32_t fx = 0; fx < W / 8; ++fx) {
+                const size_t i = (size_t)fy * (W / 8) + fx;
+                const float x = (float)fx * 8.0f + 4.0f;
+                const float vx = clampf(155.0f + 30.0f * (x - 256.0f) / 129.0f, 135.0f, 185.0f);
+                fl0[i * 2 + 0] = f32ToF16(-0.5f * vx / (float)W); fl0[i * 2 + 1] = f32ToF16(0.0f);
+                fl1[i * 2 + 0] = f32ToF16(+0.5f * vx / (float)W); fl1[i * 2 + 1] = f32ToF16(0.0f);
+            }
+        }
+        fillWeights(0.50f, 0.50f, 0.0f, 0.0f, 0.0f);
+        uploadScene();
+        dispatch6x(psoZ, 4u);
+        readPx(0, outRes.panR, outRes.panG, outRes.panB);
+        outRes.okPanBg = (outRes.panR >= 222 && outRes.panG >= 222 && outRes.panB >= 222);
+    }
+
+    // Sub-test 4: Cyberpunk RT reflection/shadow safety (vSplat=0, vFlow=25) — flow->splat rescue must NOT fire
+    {
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = (size_t)y * W + x;
+                const bool rt0 = (x >= 230u && x <= 253u);
+                const bool rt1 = (x >= 259u && x <= 282u);
+                img0[i * 4 + 0] = rt0 ? 40u : 30u; img0[i * 4 + 1] = rt0 ? 220u : 30u; img0[i * 4 + 2] = rt0 ? 230u : 35u; img0[i * 4 + 3] = 255u;
+                img1[i * 4 + 0] = rt1 ? 40u : 30u; img1[i * 4 + 1] = rt1 ? 220u : 30u; img1[i * 4 + 2] = rt1 ? 230u : 35u; img1[i * 4 + 3] = 255u;
+                sp0[i * 2 + 0] = packHalf2(0.0f, 0.0f); sp0[i * 2 + 1] = 1u;
+                sp1[i * 2 + 0] = packHalf2(0.0f, 0.0f); sp1[i * 2 + 1] = 1u;
+                dp0[i * 2 + 0] = f32ToF16(4.0f); dp0[i * 2 + 1] = f32ToF16(4.0f);
+                dp1[i * 2 + 0] = f32ToF16(4.0f); dp1[i * 2 + 1] = f32ToF16(4.0f);
+            }
+        }
+        for (size_t i = 0; i < (size_t)(W / 8) * (H / 8); ++i) {
+            fl0[i * 2 + 0] = f32ToF16(-12.5f / (float)W); fl0[i * 2 + 1] = f32ToF16(0.0f);
+            fl1[i * 2 + 0] = f32ToF16(+12.5f / (float)W); fl1[i * 2 + 1] = f32ToF16(0.0f);
+        }
+        fillWeights(0.0f, 0.0f, 0.50f, 0.50f, 0.0f);
+        uploadScene();
+        dispatch6x(psoZ, 4u);
+        int r1 = 0, r5 = 0;
+        readPx(0, r1, outRes.rtG1, outRes.rtB1);
+        readPx(4, r5, outRes.rtG5, outRes.rtB5);
+        outRes.okCpRt = (outRes.rtG1 >= 190 && outRes.rtB1 >= 200 && outRes.rtG5 >= 190 && outRes.rtB5 >= 200);
+    }
+
+    outRes.devRem = env.dev->GetDeviceRemovedReason();
+    psoZ->Release(); psoNoZ->Release();
+    cb0Buf->Release(); cb1Buf->Release();
+    scratchBuf->Release(); ghostMaskBuf->Release();
+    rgb0->Release(); rgb1->Release(); hudUi->Release();
+    flow0->Release(); flow1->Release(); splat0->Release(); splat1->Release();
+    dep0->Release(); dep1->Release(); hudRaw->Release();
+    for (int i = 0; i < 6; ++i) outs[i]->Release();
+    heap->Release(); rs->Release();
+    env.cleanup();
+    return SUCCEEDED(outRes.devRem) ? 0 : 1;
+}
+
+static int case_third_person_character_halo_5x() {
+    double bR0 = 255.0, bG0 = 0.0, hR0 = 0.0; HRESULT dr0 = S_OK;
+    int rc0 = runThirdPersonCharHalo5xPass(0, bR0, bG0, hR0, dr0);
+    double bR1 = 255.0, bG1 = 0.0, hR1 = 0.0; HRESULT dr1 = S_OK;
+    int rc1 = runThirdPersonCharHalo5xPass(1, bR1, bG1, hR1, dr1);
+    CrimsonDesert6xAuditResult a{};
+    int rcA = runCrimsonDesert6xShaderAudit(a);
+    printf("[CASE50 third_person_character_halo_5x] depth0(bandR=%.1f bandG=%.1f headR=%.1f dr=0x%08lX) "
+           "depth1(bandR=%.1f bandG=%.1f headR=%.1f dr=0x%08lX) | "
+           "6xAudit(stripZ=%d[t1=%d/%d t5=%d/%d] asymNoZ=%d[t1=%d/%d t3=%d t5=%d] "
+           "w4=%d[d2=%d d4=%d] panBg=%d[%d,%d,%d] cpRt=%d[t1=%d/%d t5=%d/%d] dr=0x%08lX)\n",
+           bR0, bG0, hR0, (unsigned long)dr0, bR1, bG1, hR1, (unsigned long)dr1,
+           a.okStripZ ? 1 : 0, a.s1R, a.s1G, a.s5R, a.s5G,
+           a.okAsymNoZ ? 1 : 0, a.asymR1, a.asymG1, a.asymR3, a.asymR5,
+           a.okW4Disocc ? 1 : 0, a.w4Diff2, a.w4Diff4,
+           a.okPanBg ? 1 : 0, a.panR, a.panG, a.panB,
+           a.okCpRt ? 1 : 0, a.rtG1, a.rtB1, a.rtG5, a.rtB5, (unsigned long)a.devRem);
+    const bool ok0 = (rc0 == 0 && SUCCEEDED(dr0) && bR0 < 110.0 && bG0 > 130.0 && hR0 > 180.0);
+    const bool ok1 = (rc1 == 0 && SUCCEEDED(dr1) && bR1 < 110.0 && bG1 > 130.0 && hR1 > 180.0);
+    const bool okA = (rcA == 0 && SUCCEEDED(a.devRem) && a.okStripZ && a.okAsymNoZ && a.okW4Disocc && a.okPanBg && a.okCpRt);
+    return (ok0 && ok1 && okA) ? 0 : 50;
+}
+
 static int runSubprocess(const char* exePath, const char* caseName) {
     std::string cmd = std::string("\"") + exePath + "\" --case " + caseName;
     STARTUPINFOA si{}; si.cb = sizeof(si);
@@ -5473,6 +6423,10 @@ int main(int argc, char** argv) {
         if (strcmp(c, "adaptive_physical_capacity_anti_ratchet") == 0) return case_adaptive_physical_capacity_anti_ratchet();
         if (strcmp(c, "deferred_inverted_phase_persistence_and_rollback") == 0) return case_deferred_inverted_phase_persistence_and_rollback();
         if (strcmp(c, "register_ui_resource_hudfix_4x_adapt") == 0) return case_register_ui_resource_hudfix_4x_adapt();
+        if (strcmp(c, "al2_pause_menu_0x20_dropout_fallback") == 0) return case_al2_pause_menu_0x20_dropout_fallback();
+        if (strcmp(c, "adaptive_depth_aware_prewarm") == 0) return case_adaptive_depth_aware_prewarm();
+        if (strcmp(c, "depth_aware_weapon_halo_4x") == 0) return case_depth_aware_weapon_halo_4x();
+        if (strcmp(c, "third_person_character_halo_5x") == 0) return case_third_person_character_halo_5x();
         fprintf(stderr, "Unknown case: %s\n", c);
         return 97;
     }
@@ -5523,9 +6477,13 @@ int main(int argc, char** argv) {
         "deferred_late_c2_no_g1_extra_sleep_5x",
         "adaptive_physical_capacity_anti_ratchet",
         "deferred_inverted_phase_persistence_and_rollback",
-        "register_ui_resource_hudfix_4x_adapt"
+        "register_ui_resource_hudfix_4x_adapt",
+        "al2_pause_menu_0x20_dropout_fallback",
+        "adaptive_depth_aware_prewarm",
+        "depth_aware_weapon_halo_4x",
+        "third_person_character_halo_5x"
     };
-    printf("=== NoExcuse Cross-Engine Stress Suite (44 Isolated Scenarios) ===\n");
+    printf("=== NoExcuse Cross-Engine Stress Suite (48 Isolated Scenarios) ===\n");
     int passed = 0, reproOrFail = 0;
     for (const char* name : allCases) {
         int rc = runSubprocess(selfPath, name);

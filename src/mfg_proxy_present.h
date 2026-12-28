@@ -560,6 +560,10 @@ static HRESULT handleProxyPresent(
     QueryPerformanceCounter(&p1);
     g_mfg.lastProxyExitQpc = p1.QuadPart;
     const double origProxyMs = double(p1.QuadPart - p0.QuadPart) / qpcMs;
+    if (SUCCEEDED(hr) && !(flags & DXGI_PRESENT_TEST)) {
+        g_mfg.qc.maybeInjectAl2EndOfFrameFallback(
+            fgOn, dtMs, origProxyMs, g_mfg.liveGpuUtilPct.load(std::memory_order_relaxed));
+    }
     g_mfg.lastOrigProxyMs = origProxyMs;
     g_mfg.atomicOrigProxyMs.store((float)origProxyMs, std::memory_order_relaxed);
     {

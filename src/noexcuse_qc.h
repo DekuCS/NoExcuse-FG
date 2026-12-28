@@ -137,6 +137,9 @@ public:
     std::atomic<uint64_t> submitCount{0};
     std::atomic<uint64_t> starveCount{0};
     std::atomic<uint64_t> queueCapWaitCount{0};
+    std::atomic<uint64_t> al2PauseFallbackCount{0};
+    std::atomic<bool>     al2PauseFallbackActive{false};
+    std::atomic<bool>     al2PauseFixEnabled{true};
 
     NoExcuseQC() {
         QueryPerformanceFrequency(&m_qpcFreq);
@@ -800,8 +803,100 @@ public:
         return fn(pExt, pData);
     }
 
+    // Anti-Lag 2 Pause/ESC Menu 0x20 (kFlagEndOfFrame) dropout fallback (Issue #7):
+    // Some games (e.g. Cyberpunk 2077) send v2 kFlagEndOfFrame (0x20) every gameplay frame while
+    // Anti-Lag 2 is active, but stop sending 0x20 in pause/ESC menus while still calling
+    // UpdateAntiLagState(NULL), causing amdxc64.dll Delag to sleep ~26 ms/frame (~35 real FPS).
+    // Strict multi-signal guard prevents any false trigger on intentional FPS caps or GPU-bound scenes:
+    //   - Enabled (`Al2PauseFix=1`), native AL2 active, gameAl2MaxFps == 0, FG ON, frameMs <= 100 ms
+    //   - Known GPU utilization < 85% (and < 60% to arm), game previously sent 0x20 and NULL tick < 100 ms ago
+    //   - Game's 0x20 absent >= 300 ms, NULL-tick driver sleep >= 8 ms & > 75% of frameMs, Present < 1 ms
+    //   - 15 consecutive real frames to arm; yields immediately on first 0x20 or v1 mode change from game.
+    bool evaluateAl2EndOfFrameDropout(
+        double nowMs, bool al2Active, uint32_t maxFps, bool fgOn,
+        double frameMs, double presentMs, float gpuPct,
+        bool sawMark, double lastMarkMs, double lastTickMs, double nullSleepMs)
+    {
+        if (m_al2PauseResetReq.exchange(false, std::memory_order_acq_rel)) {
+            m_missingRenderEndStreak = 0;
+            if (al2PauseFallbackActive.exchange(false, std::memory_order_acq_rel) && m_log) {
+                m_log("[RDNA-MLFG] AL2-PAUSE-FIX: Game resumed 0x20/v1 -> fallback yielded immediately (injected=%llu)\n",
+                      (unsigned long long)al2PauseFallbackCount.load(std::memory_order_relaxed));
+            }
+            return false;
+        }
+        const bool usable = al2PauseFixEnabled.load(std::memory_order_acquire)
+            && al2Active && (maxFps == 0u)
+            && fgOn && (frameMs > 0.0 && frameMs <= 100.0)
+            && (gpuPct > 1.0f && gpuPct < 85.0f)
+            && sawMark && (nowMs - lastTickMs) >= 0.0 && (nowMs - lastTickMs) < 100.0;
+        if (!usable) {
+            m_missingRenderEndStreak = 0;
+            if (al2PauseFallbackActive.exchange(false, std::memory_order_acq_rel) && m_log) {
+                m_log("[RDNA-MLFG] AL2-PAUSE-FIX: 0x20 fallback deactivated (al2=%d maxFps=%u fg=%d gpu=%.0f%%)\n",
+                      al2Active ? 1 : 0, maxFps, fgOn ? 1 : 0, gpuPct);
+            }
+            return false;
+        }
+        if (!al2PauseFallbackActive.load(std::memory_order_acquire)) {
+            const bool stuck = (nowMs - lastMarkMs) >= 300.0
+                && (nullSleepMs >= 8.0) && (nullSleepMs > 0.75 * frameMs)
+                && (presentMs < 1.0) && (gpuPct < 60.0f);
+            m_missingRenderEndStreak = stuck ? (m_missingRenderEndStreak + 1u) : 0u;
+            if (m_missingRenderEndStreak < 15u) {
+                return false;
+            }
+            if (!al2PauseFallbackActive.exchange(true, std::memory_order_acq_rel) && m_log) {
+                m_log("[RDNA-MLFG] AL2-PAUSE-FIX: ESC/pause 0x20 dropout verified (markAge=%.0fms sleep=%.1fms frame=%.1fms pxy=%.2fms gpu=%.0f%%) -> injecting safe 0x20 fallback\n",
+                      nowMs - lastMarkMs, nullSleepMs, frameMs, presentMs, gpuPct);
+            }
+        }
+        return true;
+    }
+
+    bool maybeInjectAl2EndOfFrameFallback(bool fgOn, double frameMs, double presentMs, float gpuPct) {
+        if (!al2PauseFixEnabled.load(std::memory_order_acquire)) return false;
+        const bool al2On = gameAl2Enabled.load(std::memory_order_acquire) &&
+                           !amdDelagBypassed.load(std::memory_order_acquire);
+        const uint32_t maxFps = gameAl2MaxFps.load(std::memory_order_acquire);
+        const bool sawMark = m_al2SawMark.load(std::memory_order_acquire);
+        if (!sawMark && !al2PauseFallbackActive.load(std::memory_order_relaxed)) return false;
+        const double qpcMs = (m_qpcFreq.QuadPart > 0) ? ((double)m_qpcFreq.QuadPart / 1000.0) : 10000.0;
+        LARGE_INTEGER nowQpc{};
+        QueryPerformanceCounter(&nowQpc);
+        const double nowMs      = (double)nowQpc.QuadPart / qpcMs;
+        const double lastMarkMs = (double)m_al2LastMarkQpc.load(std::memory_order_acquire) / qpcMs;
+        const double lastTickMs = (double)m_al2NullTickQpc.load(std::memory_order_acquire) / qpcMs;
+        const double nullSlpMs  = (double)m_al2NullSleepMs.load(std::memory_order_acquire);
+        if (!evaluateAl2EndOfFrameDropout(nowMs, al2On, maxFps, fgOn, frameMs, presentMs, gpuPct,
+                                          sawMark, lastMarkMs, lastTickMs, nullSlpMs)) {
+            return false;
+        }
+        void* ext = m_al2MarkExt.load(std::memory_order_acquire);
+        if (!ext) ext = m_extAtomic.load(std::memory_order_acquire);
+        if (!ext || !m_origUpdateFn) return false;
+        alignas(16) uint8_t pkt[0xB0] = {};
+        *(uint32_t*)(pkt + 0x00) = 0xB0u;
+        *(uint32_t*)(pkt + 0x04) = 2u;
+        *(uint32_t*)(pkt + 0x08) = kFlagEndOfFrame;
+        HRESULT hr = callOriginal(ext, pkt);
+        if (SUCCEEDED(hr)) {
+            al2PauseFallbackCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
 private:
     static inline std::atomic<NoExcuseQC*> s_activeInstance{nullptr};
+
+    uint32_t              m_missingRenderEndStreak = 0;
+    std::atomic<bool>     m_al2SawMark{false};
+    std::atomic<bool>     m_al2PauseResetReq{false};
+    std::atomic<void*>    m_al2MarkExt{nullptr};
+    std::atomic<int64_t>  m_al2LastMarkQpc{0};
+    std::atomic<int64_t>  m_al2NullTickQpc{0};
+    std::atomic<float>    m_al2NullSleepMs{0.0f};
 
     LogFn                 m_log = nullptr;
     LARGE_INTEGER         m_qpcFreq{};
@@ -1370,7 +1465,15 @@ private:
                 self->m_hookAl2Enabled.store(true, std::memory_order_release);
                 self->syncAl2StateAndContext();
             }
-            return self->m_origUpdateFn(pThis, nullptr);
+            LARGE_INTEGER t0{}, t1{};
+            QueryPerformanceCounter(&t0);
+            HRESULT hr = self->m_origUpdateFn(pThis, nullptr);
+            QueryPerformanceCounter(&t1);
+            const double qpcMs = (self->m_qpcFreq.QuadPart > 0) ? ((double)self->m_qpcFreq.QuadPart / 1000.0) : 10000.0;
+            const double slpMs = std::max(0.0, (double)(t1.QuadPart - t0.QuadPart) / qpcMs);
+            self->m_al2NullSleepMs.store((float)slpMs, std::memory_order_release);
+            self->m_al2NullTickQpc.store(t1.QuadPart, std::memory_order_release);
+            return hr;
         }
 
         // Case 2: Inspect versioned packet header (uiSize, uiVersion)
@@ -1382,6 +1485,12 @@ private:
             const bool en = (v1->eMode == 1u);
             self->m_sawExplicitAl2V1.store(true, std::memory_order_release);
             self->gameAl2MaxFps.store(v1->maxFPS, std::memory_order_release);
+            {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                self->m_al2LastMarkQpc.store(now.QuadPart, std::memory_order_release);
+                self->m_al2PauseResetReq.store(true, std::memory_order_release);
+            }
             if (en) {
                 self->m_lastAl2SeenTick.store(GetTickCount64(), std::memory_order_relaxed);
             } else {
@@ -1401,6 +1510,10 @@ private:
                 LARGE_INTEGER now{};
                 QueryPerformanceCounter(&now);
                 self->m_lastRenderEndQpc.store(now.QuadPart, std::memory_order_release);
+                self->m_al2MarkExt.store(pThis, std::memory_order_release);
+                self->m_al2LastMarkQpc.store(now.QuadPart, std::memory_order_release);
+                self->m_al2SawMark.store(true, std::memory_order_release);
+                self->m_al2PauseResetReq.store(true, std::memory_order_release);
                 self->renderEndCount.fetch_add(1, std::memory_order_relaxed);
             }
             if ((v2->flags & kFlagInputIdx) != 0u) {

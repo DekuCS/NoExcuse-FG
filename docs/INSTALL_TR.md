@@ -1,5 +1,8 @@
 # NoExcuse-FG — Türkçe Kurulum ve Kullanım Rehberi
 
+> [!NOTE]
+> **Tek Kişilik Öğrenci Geliştirici & Sıradaki Proje (`NoExcuse-RR`):** NoExcuse ekosistemi tek bir öğrenci geliştirici tarafından boş zamanlarımda geliştirilip sürdürülüyor. Yakında AMD RDNA kartlar için **NoExcuse-RR** (**Ray Regeneration**) projesine başlamayı planlıyorum. NoExcuse-FG işinize yaradıysa ve geliştirme/test sürecine katkı sunmak isterseniz **[GitHub Sponsors](https://github.com/sponsors/versodv)** veya **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** üzerinden destek olabilirsiniz — desteğiniz gerçekten çok değerli, teşekkürler!
+
 **NoExcuse-FG**, **AMD RDNA 4 (`RX 9000`)**, **RDNA 3 / 3.5 (`RX 7000`, ROG Ally vb.)** ve **RDNA 2 (`RX 6000`)** ekran kartlarında OptiScaler gerekmeden **FSR 4.0.2 ML Frame Generation**, kesintisiz **Adaptive (`1.0×–6.0×`) / `2×–6×` Multi-Frame Generation** ve yerleşik **QueueCut** düşük gecikme kontrolü sunar.
 
 > [!CAUTION]
@@ -60,7 +63,13 @@ RDNA 3 ve RDNA 4 kartlar otomatik **`NATIVE`** modunda çalışır. **RDNA 2** k
 
 ---
 
-## 4. Gizlilik ve Güvenlik
+## 4. Bilinen Sorunlar
+
+- **Ray-Traced Shadows (Işın İzlemeli Gölgeler):** RT Shadows açık oyunlarda (ör. *Cyberpunk 2077* RT Psycho), hareketli ışın izlemeli gölgeler 3B hareket vektörü taşımadığı için üretilen karelerde zaman zaman iz bırakma / ghosting görülebilir.
+
+---
+
+## 5. Gizlilik ve Güvenlik
 
 - **Tamamen yerel:** Loglar, benchmark raporları ve `COLLECT LOG` dosyaları bilgisayarınızdan dışarı gönderilmez.
 - **SHA-256 Doğrulama:** Tüm sürümler GitHub Actions üzerinde kaynak koddan derlenir ve her sürümde `SHA256SUMS.txt` paylaşılır.

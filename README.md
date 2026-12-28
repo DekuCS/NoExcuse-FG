@@ -1,5 +1,8 @@
 # NoExcuse-FG
 
+> [!NOTE]
+> **Solo Student Developer & Next Project (`NoExcuse-RR`):** The NoExcuse ecosystem is built and maintained by a single student developer in my spare time. I'm currently planning to start **NoExcuse-RR** (bringing neural **Ray Regeneration** to RDNA GPUs). If NoExcuse-FG has been useful to you and you'd like to help fund hardware/testing and keep development going, supporting via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** truly makes a difference — thank you!
+
 > **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
 **FSR 4 ML Frame Generation (`Adaptive 1.0×–6.0×` & `2×–6×`) for AMD RDNA 4, RDNA 3, and RDNA 2 — No OptiScaler Required**
@@ -128,6 +131,12 @@ On RDNA 2, switch between 5 profiles **live in-game** via the `[Home]` menu *(RD
 | **`PageUp`** *(or `F8`)* | Toggle compact 1-line FPS & FG latency counter |
 | **`F7`** | Start / stop benchmark recording (saves CSV + summary report) |
 | **`Home` → `COLLECT LOG`** | Create a single support log bundle when reporting an issue |
+
+---
+
+## Known Issues
+
+- **Ray-Traced Shadows (RT Shadows):** In games with Ray-Traced Shadows enabled (e.g., *Cyberpunk 2077* RT Psycho), moving or shifting RT shadows lack dedicated 3D motion vectors and can occasionally exhibit trailing or ghosting on generated frames.
 
 ---
 

@@ -361,14 +361,18 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
     EngineState::Pass190Set* ps = cp->set4k.hasDesc ? &cp->set4k : (cp->set8k.hasDesc ? &cp->set8k : nullptr);
     if (!ps) return 0;
 
-    // Prewarm HUD-FIX cs_5_0 asynchronously on the background thread (eliminates 31-35ms first-3X stall!)
+    // Prewarm HUD-FIX cs_5_0 and Depth-Aware kDepthLinHlsl asynchronously on the background thread
     if (g_mfg.hudFixEnabled && !g_mfg.hudFixFailed && cp->fgDevice && hasPostHudComposite()) {
         if (!g_mfg.hudPso && !g_mfg.hudDev) {
             ensureHudFixPipeline(cp->fgDevice);
         }
     }
+    if (isDepthAwareWanted() && !g_mfg.depthCaptureFailed.load(std::memory_order_acquire) && cp->fgDevice) {
+        launchDepthPrewarmAsync(cp->fgDevice);
+    }
 
-    const int curM = g_mfg.multiplier.load(std::memory_order_acquire);
+    const int  curM     = g_mfg.multiplier.load(std::memory_order_acquire);
+    const bool curAdapt = (g_mfg.adaptiveActive.load(std::memory_order_acquire) != 0);
     const bool curDepth = isDepthAwareWanted();
     const bool curGuard = isFgGuardWanted();
     EngineState::Pass190PsoId order[13] = {
@@ -380,28 +384,34 @@ static DWORD WINAPI pass190PrewarmProc(LPVOID param) {
         EngineState::PSO_NOHUD_POST,   EngineState::PSO_T50_CUSTOM,
         EngineState::PSO_T50_ANTIGHOST
     };
-    auto prioClean = curGuard
-        ? ((curM == 3) ? EngineState::PSO_MULTI_CLEAN_D3
-         : (curM == 4) ? EngineState::PSO_MULTI_CLEAN_D4
-         : (curM == 5) ? EngineState::PSO_MULTI_CLEAN_D5 : EngineState::PSO_MULTI_CLEAN_D6)
-        : (curDepth
-            ? ((curM == 3) ? EngineState::PSO_MULTI_CLEAN_Z3
-             : (curM == 4) ? EngineState::PSO_MULTI_CLEAN_Z4
-             : (curM == 5) ? EngineState::PSO_MULTI_CLEAN_Z5 : EngineState::PSO_MULTI_CLEAN_Z6)
-            : ((curM == 3) ? EngineState::PSO_MULTI_CLEAN3
-             : (curM == 4) ? EngineState::PSO_MULTI_CLEAN4
-             : (curM == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6));
-    auto prioFull  = curGuard
-        ? ((curM == 3) ? EngineState::PSO_MULTI_D3
-         : (curM == 4) ? EngineState::PSO_MULTI_D4
-         : (curM == 5) ? EngineState::PSO_MULTI_D5 : EngineState::PSO_MULTI_D6)
-        : (curDepth
-            ? ((curM == 3) ? EngineState::PSO_MULTI_Z3
-             : (curM == 4) ? EngineState::PSO_MULTI_Z4
-             : (curM == 5) ? EngineState::PSO_MULTI_Z5 : EngineState::PSO_MULTI_Z6)
-            : ((curM == 3) ? EngineState::PSO_MULTI3
-             : (curM == 4) ? EngineState::PSO_MULTI4
-             : (curM == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6));
+    auto prioClean = curAdapt
+        ? (curGuard ? EngineState::PSO_ADAPT_CLEAN_D
+                    : (curDepth ? EngineState::PSO_ADAPT_CLEAN_Z : EngineState::PSO_ADAPT_CLEAN))
+        : (curGuard
+            ? ((curM == 3) ? EngineState::PSO_MULTI_CLEAN_D3
+             : (curM == 4) ? EngineState::PSO_MULTI_CLEAN_D4
+             : (curM == 5) ? EngineState::PSO_MULTI_CLEAN_D5 : EngineState::PSO_MULTI_CLEAN_D6)
+            : (curDepth
+                ? ((curM == 3) ? EngineState::PSO_MULTI_CLEAN_Z3
+                 : (curM == 4) ? EngineState::PSO_MULTI_CLEAN_Z4
+                 : (curM == 5) ? EngineState::PSO_MULTI_CLEAN_Z5 : EngineState::PSO_MULTI_CLEAN_Z6)
+                : ((curM == 3) ? EngineState::PSO_MULTI_CLEAN3
+                 : (curM == 4) ? EngineState::PSO_MULTI_CLEAN4
+                 : (curM == 5) ? EngineState::PSO_MULTI_CLEAN5 : EngineState::PSO_MULTI_CLEAN6)));
+    auto prioFull  = curAdapt
+        ? (curGuard ? EngineState::PSO_ADAPT_D
+                    : (curDepth ? EngineState::PSO_ADAPT_Z : EngineState::PSO_ADAPT))
+        : (curGuard
+            ? ((curM == 3) ? EngineState::PSO_MULTI_D3
+             : (curM == 4) ? EngineState::PSO_MULTI_D4
+             : (curM == 5) ? EngineState::PSO_MULTI_D5 : EngineState::PSO_MULTI_D6)
+            : (curDepth
+                ? ((curM == 3) ? EngineState::PSO_MULTI_Z3
+                 : (curM == 4) ? EngineState::PSO_MULTI_Z4
+                 : (curM == 5) ? EngineState::PSO_MULTI_Z5 : EngineState::PSO_MULTI_Z6)
+                : ((curM == 3) ? EngineState::PSO_MULTI3
+                 : (curM == 4) ? EngineState::PSO_MULTI4
+                 : (curM == 5) ? EngineState::PSO_MULTI5 : EngineState::PSO_MULTI6)));
 
     auto warmOne = [&](EngineState::Pass190PsoId id, int pauseMs) -> bool {
         if (InterlockedCompareExchange(&cp->prewarmCancel, 0, 0) != 0) return false;

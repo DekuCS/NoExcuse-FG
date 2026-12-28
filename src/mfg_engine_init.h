@@ -6,7 +6,7 @@
 static void initEngine(
     LogFn logFn, const std::string& iniPath, const OverlaySettings& initialCfg,
     const std::string& dllDir = "", const std::string& localDir = "", const std::string& exePath = "",
-    const char* version = "1.7.2-preview.1", bool enableTelemetry = true, bool enableGpuTimestamps = true,
+    const char* version = "1.7.2", bool enableTelemetry = true, bool enableGpuTimestamps = true,
     bool blockInputInMenu = true, bool enablePacingDiag = false, bool enableDebugPacingLines = false)
 {
     g_mfg.log = logFn;
@@ -179,6 +179,16 @@ static void initEngine(
             if (qcLen > 0) qcModeInit = parseQcStr(qcbuf);
         }
         g_mfg.qc.init(logFn, qcModeInit);
+        {
+            char apfBuf[16] = {};
+            bool apfInit = true;
+            if (GetEnvironmentVariableA("MLFG_AL2_PAUSE_FIX", apfBuf, sizeof(apfBuf)) > 0) {
+                apfInit = (atoi(apfBuf) != 0 || _stricmp(apfBuf, "true") == 0 || _stricmp(apfBuf, "on") == 0);
+            } else {
+                apfInit = (GetPrivateProfileIntA("Settings", "Al2PauseFix", 1, iniPath.c_str()) != 0);
+            }
+            g_mfg.qc.al2PauseFixEnabled.store(apfInit, std::memory_order_release);
+        }
         g_mfg.tele.onMfgQualityFlags(depthInit, fgGuardInit);
     }
     if (g_mfg.log) {
@@ -1147,6 +1157,7 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
         if (FAILED(hr) || !g_mfg.depthHeap) { g_mfg.depthCaptureFailed.store(true, std::memory_order_release); return false; }
         g_mfg.depthDescInc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     }
+    if (w == 0u || h == 0u) return true;
     if (g_mfg.depthW != w || g_mfg.depthH != h || !g_mfg.depthRing[0]) {
         clearDepthRingMetaLocked();
         for (int i = 0; i < EngineState::DEPTH_RING_SLOTS; ++i) {
@@ -1176,9 +1187,38 @@ static bool ensureDepthCapturePipelineLocked(ID3D12Device* dev, uint32_t w, uint
     return true;
 }
 
+static std::atomic<bool> g_depthPrewarmInFlight{false};
+
+static DWORD WINAPI depthPrewarmThreadProc(LPVOID param) {
+    auto* dev = reinterpret_cast<ID3D12Device*>(param);
+    if (dev) {
+        {
+            std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
+            ensureDepthCapturePipelineLocked(dev, 0u, 0u);
+        }
+        dev->Release();
+    }
+    g_depthPrewarmInFlight.store(false, std::memory_order_release);
+    return 0;
+}
+
+static void launchDepthPrewarmAsync(ID3D12Device* dev) {
+    if (!dev || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
+    if (g_depthPrewarmInFlight.exchange(true, std::memory_order_acq_rel)) return;
+    dev->AddRef();
+    HANDLE h = CreateThread(nullptr, 0, depthPrewarmThreadProc, dev, 0, nullptr);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        dev->Release();
+        g_depthPrewarmInFlight.store(false, std::memory_order_release);
+    }
+}
+
 static void onPrepareDispatchDepth(const void* prepDesc) {
     if (!prepDesc || !isDepthAwareWanted() || g_mfg.depthCaptureFailed.load(std::memory_order_acquire)) return;
-    if (g_mfg.multiplier.load(std::memory_order_relaxed) <= 2) return;
+    if (g_mfg.multiplier.load(std::memory_order_relaxed) <= 2 &&
+        g_mfg.adaptiveActive.load(std::memory_order_relaxed) == 0) return;
 
     const uint8_t* pr = (const uint8_t*)prepDesc;
     const uint64_t prepFrameId = *(const uint64_t*)(pr + 16);
@@ -1213,6 +1253,17 @@ static void onPrepareDispatchDepth(const void* prepDesc) {
 
     ID3D12Device* dev = nullptr;
     if (FAILED(depthRes->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
+    // Never block the game render thread with synchronous D3DCompile on the first Depth-Aware frame:
+    // compile kDepthLinHlsl asynchronously and skip capture for the 1-2 frames until depthPso is ready.
+    {
+        std::unique_lock<std::mutex> tryLk(g_mfg.depthMtx, std::try_to_lock);
+        if (!tryLk.owns_lock() || g_mfg.depthDev != dev || !g_mfg.depthPso) {
+            if (tryLk.owns_lock()) tryLk.unlock();
+            launchDepthPrewarmAsync(dev);
+            dev->Release();
+            return;
+        }
+    }
 
     std::lock_guard<std::mutex> lk(g_mfg.depthMtx);
     if (!ensureDepthCapturePipelineLocked(dev, capW, capH)) {
