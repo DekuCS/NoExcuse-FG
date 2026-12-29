@@ -14,8 +14,6 @@
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
 
-> [!IMPORTANT]
-> **License (Source-Available — All Rights Reserved):** Building from source for your own **personal use is allowed**. Redistributing the source code, modified versions, or compiled binaries is **prohibited**. See [LICENSE](LICENSE) for full terms.
 
 **NoExcuse-FG** brings AMD FSR 4.0.2 Machine-Learning Frame Generation, smooth **Fractional Adaptive (`1.0×–6.0×`)** and fixed **`2×–6×` Multi-Frame Generation**, and built-in **QueueCut** input-latency control to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean 12-theme in-game `[Home]` menu and one-click installer.
 
@@ -199,7 +197,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 `
 
 ---
 
-## Disclaimer & License
 
-This project is an independent **source-available** project governed by its **[All Rights Reserved License](LICENSE)** (personal local builds permitted; redistribution or commercial use prohibited without written permission from `versodv`) and has **no affiliation with or endorsement from AMD**. You must provide your own copy of the official AMD FSR DLLs.  
-"AMD", "Radeon", "RDNA", and "FidelityFX" are trademarks of Advanced Micro Devices, Inc. `third_party/ffx_sdk/` redistributes official AMD FidelityFX SDK C headers under their original MIT License.
