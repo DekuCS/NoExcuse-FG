@@ -1,19 +1,9 @@
 # NoExcuse-FG
 
-> [!NOTE]
-> **Solo Student Developer & Next Project (`NoExcuse-RR`):** The NoExcuse ecosystem is built and maintained by a single student developer in my spare time. I'm currently planning to start **NoExcuse-RR** (bringing neural **Ray Regeneration** to RDNA GPUs). If NoExcuse-FG has been useful to you and you'd like to help fund hardware/testing and keep development going, supporting via **[GitHub Sponsors](https://github.com/sponsors/versodv)** or **[Buy Me a Coffee](https://buymeacoffee.com/umutcancil)** truly makes a difference — thank you!
-
-> **NoExcuse Ecosystem:** [NoExcuse Launcher](https://github.com/versodv/noexcuse-launcher) · **NoExcuse-FG (Auto / 2×–6× Frame Gen)** · [NoExcuse-SR (FSR4+ / FSR4−)](https://github.com/versodv/noexcuse-sr) · [NoExcuse-QC (QueueCut)](https://github.com/versodv/NoExcuse-QC) · [Troubleshooting & FAQ](https://github.com/versodv/noexcuse-launcher/blob/main/docs/TROUBLESHOOTING.md)
 
 **FSR 4 ML Frame Generation (`Adaptive 1.0×–6.0×` & `2×–6×`) for AMD RDNA 4, RDNA 3, and RDNA 2 — No OptiScaler Required**
 
-[![Latest Release](https://img.shields.io/github/v/release/versodv/noexcuse-fg?label=Latest%20Release&color=c266fa)](https://github.com/versodv/noexcuse-fg/releases/latest)
-[![CI Build & Audit](https://img.shields.io/github/actions/workflow/status/versodv/noexcuse-fg/ci.yml?label=CI%20Build%20%26%20Audit)](https://github.com/versodv/noexcuse-fg/actions/workflows/ci.yml)
-[![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(All%20Rights%20Reserved)-orange.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20DX12-0078D6)](README.md)
-[![GitHub Sponsors](https://img.shields.io/badge/GitHub%20Sponsors-Support-EA4AAA?logo=github-sponsors&logoColor=white)](https://github.com/sponsors/versodv)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/umutcancil)
-
 
 **NoExcuse-FG** brings AMD FSR 4.0.2 Machine-Learning Frame Generation, smooth **Fractional Adaptive (`1.0×–6.0×`)** and fixed **`2×–6×` Multi-Frame Generation**, and built-in **QueueCut** input-latency control to DirectX 12 single-player games on **RDNA 4 (RX 9000)**, **RDNA 3 / 3.5 (RX 7000 & handheld APUs like ROG Ally)**, and **RDNA 2 (RX 6000)** GPUs — with a clean 12-theme in-game `[Home]` menu and one-click installer.
 
